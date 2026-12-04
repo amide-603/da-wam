@@ -5,6 +5,8 @@ source "$ROOT/environment/activate_model.sh"
 export OPENSCENE_DATA_ROOT="${OPENSCENE_DATA_ROOT:-/mnt/c2-worldmodel/training_data/OpenScene/dataset}"
 export NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-/mnt/c2-worldmodel/2639639/navsim_exp}"
 export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-$OPENSCENE_DATA_ROOT/maps}" NUPLAN_MAP_VERSION=nuplan-maps-v1.0
+export NAVSIM_AGENT_CUDA="${NAVSIM_AGENT_CUDA:-1}"
+PRETRAIN_PT_PATH="$(realpath -m "${PRETRAIN_PT_PATH:-$ROOT/checkpoints/vjepa2_1_vitl.pt}")"
 config_only=false
 for arg in "$@"; do [[ "$arg" == --cfg* ]] && config_only=true; done
 if [[ "$config_only" == false ]]; then
@@ -16,7 +18,7 @@ extra=()
 [[ -z "${METRIC_CACHE_PATH:-}" ]] || extra+=("metric_cache_path=$METRIC_CACHE_PATH")
 exec "$MODEL_ENV/bin/python" navsim/planning/script/run_pdm_score.py \
  train_test_split=navtest agent=drive_jepa_perception_based_agent \
- +agent.config.vjepa_version=2.1 "+agent.config.pretrain_pt_path=$ROOT/checkpoints/vjepa2_1_vitl.pt" \
+ +agent.config.vjepa_version=2.1 "+agent.config.pretrain_pt_path=$PRETRAIN_PT_PATH" \
  +agent.config.image_architecture=vjepa2_1_vit_large_384 +agent.config.freeze_encoder=True \
  +agent.config.use_lora=True +agent.config.lora_rank=32 +agent.config.proposal_num=32 \
  agent.config.posttraj_future_enabled=True agent.config.posttraj_future_loss_weight=0.1 \

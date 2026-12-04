@@ -19,4 +19,4 @@ export CHECKPOINT_SAVE_TOP_K="${CHECKPOINT_SAVE_TOP_K:-3}"
 export CHECKPOINT_SAVE_LAST="${CHECKPOINT_SAVE_LAST:-true}"
 export EXPERIMENT_NAME="${EXPERIMENT_NAME:-PB_G_PostTrajFuture_Joint30}"
 
-exec bash "${SCRIPT_DIR}/run_posttraj_future_stageA.sh"
+exec bash "${SCRIPT_DIR}/run_posttraj_future_stageA.sh" "$@"

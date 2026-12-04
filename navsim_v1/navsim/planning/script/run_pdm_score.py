@@ -9,7 +9,6 @@ import pickle
 import os
 import uuid
 
-import torch.nn as nn
 import hydra
 from hydra.utils import instantiate
 from omegaconf import DictConfig
@@ -33,15 +32,6 @@ CONFIG_PATH = "config/pdm_scoring"
 CONFIG_NAME = "default_run_pdm_score"
 
 
-def move_all_modules_to_gpu(instance):
-    """
-    Move all nn.Module attributes of a class instance to GPU.
-    """
-    for attr_name in dir(instance):
-        attr = getattr(instance, attr_name)
-        if isinstance(attr, nn.Module):
-            setattr(instance, attr_name, attr.cuda())
-
 def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[Dict[str, Any]]:
     """
     Helper function to run PDMS evaluation in.
@@ -64,8 +54,8 @@ def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[D
     agent.initialize()
     agent.eval()
 
-    move_all_modules_to_gpu(agent)
-
+    if os.environ.get("NAVSIM_AGENT_CUDA", "1") == "1":
+        agent.cuda()
 
     metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
     scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)

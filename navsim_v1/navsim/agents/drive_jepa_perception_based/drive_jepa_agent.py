@@ -229,7 +229,10 @@ class DriveJEPAAgent(AbstractAgent):
                 if self.b2d:
                     self.worker = RayDistributedNoTorch(threads_per_node=8)
                 else:
-                    self.worker = SingleMachineParallelExecutor(use_process_pool=True, max_workers=16)
+                    score_workers = int(os.environ.get("NAVSIM_SCORE_WORKERS", "16"))
+                    if score_workers < 1:
+                        raise ValueError("NAVSIM_SCORE_WORKERS must be a positive integer")
+                    self.worker = SingleMachineParallelExecutor(use_process_pool=True, max_workers=score_workers)
                 self.worker_map=worker_map
 
             from .score_module.compute_navsim_score import get_scores
@@ -454,12 +457,14 @@ class DriveJEPAAgent(AbstractAgent):
 
         target_trajectory = targets["trajectory"]
         proposals=proposals.detach()
+        load_anchor_indices = not test and not self._config.posttraj_stage2_enabled
 
         data_points = [
             {
                 "token": metric_cache_paths[token],
                 "poses": poses,
-                "test": test
+                "test": test,
+                "load_anchor_indices": load_anchor_indices,
             }
             for token, poses in zip(targets["token"], proposals.float().cpu().numpy())
         ]

@@ -3,13 +3,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NAVSIM_DEVKIT_ROOT="${NAVSIM_DEVKIT_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-/mnt/c2-worldmodel/2639639/navsim_exp}"
 OPENSCENE_DATA_ROOT="${OPENSCENE_DATA_ROOT:-/mnt/c2-worldmodel/training_data/OpenScene/dataset}"
-CONDA_SH="${CONDA_SH:-/home/myuser/miniconda3/etc/profile.d/conda.sh}"
-CONDA_ENV="${CONDA_ENV:-drive-jepa}"
 
-NUM_GPUS="${NUM_GPUS:-8}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
 PROPOSAL_NUM="${PROPOSAL_NUM:-32}"
 MAX_EPOCHS="${MAX_EPOCHS:-20}"
@@ -58,8 +55,21 @@ POSTTRAJ_JOINT_SAFETY_RANK_WEIGHT_SCHEDULE="${POSTTRAJ_JOINT_SAFETY_RANK_WEIGHT_
 POSTTRAJ_JOINT_SAFE_FINAL_RANK_WEIGHT_SCHEDULE="${POSTTRAJ_JOINT_SAFE_FINAL_RANK_WEIGHT_SCHEDULE:-[]}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-16}"
 DATALOADER_PREFETCH_FACTOR="${DATALOADER_PREFETCH_FACTOR:-4}"
-TRAINER_STRATEGY="${TRAINER_STRATEGY:-ddp_find_unused_parameters_true}"
-TRAINER_PRECISION="${TRAINER_PRECISION:-bf16}"
+TRAINER_ACCELERATOR="${TRAINER_ACCELERATOR:-gpu}"
+TRAINER_DEVICES="${TRAINER_DEVICES:-${NUM_GPUS:-auto}}"
+if [[ "${TRAINER_ACCELERATOR}" == "cpu" ]]; then
+  TRAINER_STRATEGY="${TRAINER_STRATEGY:-auto}"
+  TRAINER_PRECISION="${TRAINER_PRECISION:-32-true}"
+  DATALOADER_PIN_MEMORY="${DATALOADER_PIN_MEMORY:-false}"
+else
+  if [[ "${TRAINER_DEVICES}" == "1" ]]; then
+    TRAINER_STRATEGY="${TRAINER_STRATEGY:-auto}"
+  else
+    TRAINER_STRATEGY="${TRAINER_STRATEGY:-ddp_find_unused_parameters_true}"
+  fi
+  TRAINER_PRECISION="${TRAINER_PRECISION:-bf16}"
+  DATALOADER_PIN_MEMORY="${DATALOADER_PIN_MEMORY:-true}"
+fi
 LIMIT_TRAIN_BATCHES="${LIMIT_TRAIN_BATCHES:-}"
 LIMIT_VAL_BATCHES="${LIMIT_VAL_BATCHES:-}"
 CHECKPOINT_SAVE_TOP_K="${CHECKPOINT_SAVE_TOP_K:-}"
@@ -68,46 +78,46 @@ CHECKPOINT_MONITOR="${CHECKPOINT_MONITOR:-}"
 CHECKPOINT_MODE="${CHECKPOINT_MODE:-}"
 CHECKPOINT_FILENAME="${CHECKPOINT_FILENAME:-}"
 LOG_NAME_OVERRIDE="${LOG_NAME_OVERRIDE:-}"
-CACHE_PATH="${CACHE_PATH:-${NAVSIM_EXP_ROOT}/train_da_wam_future_cache}"
-PRETRAIN_PT_PATH="${PRETRAIN_PT_PATH:-/mnt/downloads-1/models/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt}"
-ANCHOR_TRAJECTORY_PATH="${ANCHOR_TRAJECTORY_PATH:-${NAVSIM_DEVKIT_ROOT}/../navsim_v2/data/8192.npy}"
+NAVSIM_SPLIT="${NAVSIM_SPLIT:-navtrain}"
+case "${NAVSIM_SPLIT}" in
+  navtrain) DATA_SPLIT=trainval; CACHE_NAME=train_da_wam_future_cache ;;
+  navmini) DATA_SPLIT=mini; CACHE_NAME=mini_da_wam_future_cache ;;
+  *) echo "FATAL: NAVSIM_SPLIT must be navtrain or navmini" >&2; exit 1 ;;
+esac
+CACHE_PATH="$(realpath -m "${CACHE_PATH:-${NAVSIM_EXP_ROOT}/${CACHE_NAME}}")"
+PRETRAIN_PT_PATH="$(realpath -m "${PRETRAIN_PT_PATH:-${REPO_ROOT}/checkpoints/vjepa2_1_vitl.pt}")"
+ANCHOR_TRAJECTORY_PATH="$(realpath -m "${ANCHOR_TRAJECTORY_PATH:-${REPO_ROOT}/navsim_v1/data/8192.npy}")"
+if [[ -n "${CHECKPOINT_PATH}" ]]; then
+  CHECKPOINT_PATH="$(realpath -ms "${CHECKPOINT_PATH}")"
+fi
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-PB_G_PostTrajFuture_StageA}"
 
-[[ -f "${CONDA_SH}" ]] || {
-  echo "FATAL: conda init not found: ${CONDA_SH}" >&2
-  exit 1
-}
-[[ -f "${PRETRAIN_PT_PATH}" ]] || {
-  echo "FATAL: V-JEPA checkpoint not found: ${PRETRAIN_PT_PATH}" >&2
-  exit 1
-}
-[[ -f "${ANCHOR_TRAJECTORY_PATH}" ]] || {
-  echo "FATAL: trajectory anchor bank not found: ${ANCHOR_TRAJECTORY_PATH}" >&2
-  exit 1
-}
-[[ -d "${CACHE_PATH}" ]] || {
-  echo "FATAL: PB cache not found: ${CACHE_PATH}" >&2
-  exit 1
-}
 [[ "${PROPOSAL_NUM}" =~ ^[1-9][0-9]*$ ]] || {
   echo "FATAL: PROPOSAL_NUM must be a positive integer: ${PROPOSAL_NUM}" >&2
   exit 1
 }
 
-source "${CONDA_SH}"
-conda activate "${CONDA_ENV}"
+if [[ -n "${CONDA_SH:-}" || -n "${CONDA_ENV:-}" ]]; then
+  source "${CONDA_SH:-/home/myuser/miniconda3/etc/profile.d/conda.sh}"
+  conda activate "${CONDA_ENV:-drive-jepa}"
+  export MODEL_ENV="${CONDA_PREFIX}"
+fi
+source "${REPO_ROOT}/environment/activate_model.sh"
 
-# The host image also provides PyTorch native libraries.  Keep the activated
-# conda build first to avoid mixing its CUDA runtime with the host build.
-CONDA_TORCH_LIB="${CONDA_PREFIX}/lib/python3.9/site-packages/torch/lib"
-export LD_LIBRARY_PATH="${CONDA_TORCH_LIB}:${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+if [[ "${DRY_RUN:-false}" != "true" ]]; then
+  [[ -f "${VJEPA2_ROOT}/app/vjepa_2_1/models/vision_transformer.py" ]] || {
+    echo "FATAL: set VJEPA2_ROOT to a V-JEPA 2.1 checkout containing app/vjepa_2_1" >&2
+    exit 1
+  }
+  [[ -s "${PRETRAIN_PT_PATH}" ]] || { echo "FATAL: V-JEPA checkpoint not found: ${PRETRAIN_PT_PATH}" >&2; exit 1; }
+  [[ -f "${ANCHOR_TRAJECTORY_PATH}" ]] || { echo "FATAL: trajectory anchor bank not found: ${ANCHOR_TRAJECTORY_PATH}" >&2; exit 1; }
+  [[ -d "${CACHE_PATH}" ]] || { echo "FATAL: PB cache not found: ${CACHE_PATH}" >&2; exit 1; }
+fi
 
 export NAVSIM_DEVKIT_ROOT NAVSIM_EXP_ROOT OPENSCENE_DATA_ROOT
-export NUPLAN_DATA_ROOT="${OPENSCENE_DATA_ROOT}"
-export NUPLAN_MAPS_ROOT="${OPENSCENE_DATA_ROOT}/maps"
-export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
-export PYTHONPATH="${NAVSIM_DEVKIT_ROOT}:${NAVSIM_DEVKIT_ROOT}/vjepa2:${PYTHONPATH:-}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+export NUPLAN_DATA_ROOT="${NUPLAN_DATA_ROOT:-${OPENSCENE_DATA_ROOT}}"
+export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-${OPENSCENE_DATA_ROOT}/maps}"
+export NUPLAN_MAP_VERSION="${NUPLAN_MAP_VERSION:-nuplan-maps-v1.0}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export PYTHONUNBUFFERED=1
@@ -125,7 +135,7 @@ echo "PB-G POST-TRAJECTORY FUTURE · ${STAGE_LABEL}"
 echo "============================================================"
 echo "root             : ${NAVSIM_DEVKIT_ROOT}"
 echo "experiment       : ${EXPERIMENT_NAME}"
-echo "GPUs / batch     : ${NUM_GPUS} / ${BATCH_SIZE} per GPU"
+echo "accelerator      : ${TRAINER_ACCELERATOR}, devices=${TRAINER_DEVICES}, batch=${BATCH_SIZE} per device"
 echo "proposals        : ${PROPOSAL_NUM}"
 echo "epochs / LR      : ${MAX_EPOCHS} / ${LR}"
 echo "LoRA rank        : ${LORA_RANK}"
@@ -224,18 +234,19 @@ CMD=(
   "+agent.config.final_score_weight=1"
   "agent.lr=${LR}"
   "experiment_name=${EXPERIMENT_NAME}"
-  "train_test_split=navtrain"
-  "split=trainval"
+  "train_test_split=${NAVSIM_SPLIT}"
+  "split=${DATA_SPLIT}"
   "dataloader.params.batch_size=${BATCH_SIZE}"
   "dataloader.params.num_workers=${DATALOADER_NUM_WORKERS}"
+  "dataloader.params.pin_memory=${DATALOADER_PIN_MEMORY}"
   "cache_path=${CACHE_PATH}"
   "use_cache_without_dataset=True"
   "force_cache_computation=False"
   "trainer.params.max_epochs=${MAX_EPOCHS}"
-  "trainer.params.accelerator=gpu"
+  "trainer.params.accelerator=${TRAINER_ACCELERATOR}"
   "trainer.params.strategy=${TRAINER_STRATEGY}"
   "trainer.params.precision=${TRAINER_PRECISION}"
-  "+trainer.params.devices=${NUM_GPUS}"
+  "+trainer.params.devices=${TRAINER_DEVICES}"
 )
 
 if [[ "${DATALOADER_NUM_WORKERS}" -gt 0 ]]; then
@@ -263,11 +274,14 @@ if [[ -n "${LOG_NAME_OVERRIDE}" ]]; then
     "val_logs=['${LOG_NAME_OVERRIDE}']"
   )
 fi
+CMD+=("$@")
 
-printf '+ %q' "${CMD[@]}"
+printf '+'
+printf ' %q' "${CMD[@]}"
 echo
 if [[ "${DRY_RUN:-false}" == "true" ]]; then
-  echo "DRY-RUN: command construction passed"
+  "${CMD[@]}" --cfg job >/dev/null
+  echo "DRY-RUN: Hydra config validated; training was not started."
 else
   # Replace this shell: do not resume reading a shared script after a long run.
   exec "${CMD[@]}"

@@ -1,6 +1,5 @@
 import numpy as np
-from .transform3d import PhotoMetricDistortionMultiViewImage ,NormalizeMultiviewImage \
-    ,RandomScaleImageMultiViewImage ,PadMultiViewImage
+from .transform3d import PhotoMetricDistortionMultiViewImage, RandomScaleImageMultiViewImage, PadMultiViewImage
 import torch
 
 PhotoMetricDistortionMultiViewImage = PhotoMetricDistortionMultiViewImage(
@@ -8,7 +7,6 @@ PhotoMetricDistortionMultiViewImage = PhotoMetricDistortionMultiViewImage(
     contrast_range=(0.5, 1.5),
     saturation_range=(0.5, 1.5),
     hue_delta=18)
-NormalizeMultiviewImage = NormalizeMultiviewImage(mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True)
 RandomScaleImageMultiViewImage = RandomScaleImageMultiViewImage(scales=[0.4])
 PadMultiViewImage = PadMultiViewImage(size=None, size_divisor=32, pad_val=0)
 
@@ -67,12 +65,8 @@ def _get_bev_feature( agent_input, training: bool=False):
     image_result=LoadMultiViewImageFromFiles(agent_input)
     # if training:
     #     image_result = PhotoMetricDistortionMultiViewImage(image_result)
-    image_result = NormalizeMultiviewImage(image_result)
     image_result = RandomScaleImageMultiViewImage(image_result)  # 432,768
     image_result = PadMultiViewImage(image_result)  # 448,768
-    imgs = [img.transpose(2, 0, 1) for img in image_result['img']]
-
-    camera_feature = torch.tensor(np.ascontiguousarray(np.stack(imgs, axis=0)))
 
     features = {
                 "img_shape": torch.FloatTensor(np.stack(image_result["img_shape"])),#8,3

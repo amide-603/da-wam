@@ -29,7 +29,8 @@ def filter_scenes(data_path: Path, scene_filter: SceneFilter) -> Dict[str, List[
     # filter logs
     log_files = list(data_path.iterdir())
     if scene_filter.log_names is not None:
-        log_files = [log_file for log_file in log_files if log_file.name.replace(".pkl", "") in scene_filter.log_names]
+        log_names = set(scene_filter.log_names)
+        log_files = [log_file for log_file in log_files if log_file.name.replace(".pkl", "") in log_names]
 
     if scene_filter.tokens is not None:
         filter_tokens = True
@@ -39,7 +40,8 @@ def filter_scenes(data_path: Path, scene_filter: SceneFilter) -> Dict[str, List[
 
     for log_pickle_path in tqdm(log_files, desc="Loading logs"):
 
-        scene_dict_list = pickle.load(open(log_pickle_path, "rb"))
+        with log_pickle_path.open("rb") as log_file:
+            scene_dict_list = pickle.load(log_file)
         for frame_list in split_list(scene_dict_list, scene_filter.num_frames, scene_filter.frame_interval):
             # Filter scenes which are too short
             if len(frame_list) < scene_filter.num_frames:
@@ -100,7 +102,7 @@ class SceneLoader:
         """
         :return: number for scenes possible to load.
         """
-        return len(self.tokens)
+        return len(self.scene_frames_dicts)
 
     def __getitem__(self, idx) -> str:
         """
@@ -115,7 +117,7 @@ class SceneLoader:
         :param token: scene identifier string.
         :return: scene dataclass
         """
-        assert token in self.tokens
+        assert token in self.scene_frames_dicts
         return Scene.from_scene_dict_list(
             self.scene_frames_dicts[token],
             self._sensor_blobs_path,
@@ -130,7 +132,7 @@ class SceneLoader:
         :param token: scene identifier string.
         :return: agent input dataclass
         """
-        assert token in self.tokens
+        assert token in self.scene_frames_dicts
         return AgentInput.from_scene_dict_list(
             self.scene_frames_dicts[token],
             self._sensor_blobs_path,

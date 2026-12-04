@@ -143,6 +143,7 @@ class Dataset(torch.utils.data.Dataset):
     ):
         super().__init__()
         self._scene_loader = scene_loader
+        self._tokens = scene_loader.tokens
         self._feature_builders = feature_builders
         self._target_builders = target_builders
 
@@ -239,9 +240,9 @@ class Dataset(torch.utils.data.Dataset):
 
         # determine tokens to cache
         if self._force_cache_computation:
-            tokens_to_cache = self._scene_loader.tokens
+            tokens_to_cache = self._tokens
         else:
-            tokens_to_cache = set(self._scene_loader.tokens) - set(self._valid_cache_paths.keys())
+            tokens_to_cache = set(self._tokens) - self._valid_cache_paths.keys()
             tokens_to_cache = list(tokens_to_cache)
             logger.info(
                 f"""
@@ -254,11 +255,11 @@ class Dataset(torch.utils.data.Dataset):
         for token in tqdm(tokens_to_cache, desc="Caching Dataset"):
             self._cache_scene_with_token(token)
 
-    def __len__(self) -> None:
+    def __len__(self) -> int:
         """
         :return: number of samples to load
         """
-        return len(self._scene_loader)
+        return len(self._tokens)
 
     def __getitem__(self, idx: int) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
         """
@@ -267,7 +268,7 @@ class Dataset(torch.utils.data.Dataset):
         :return: tuple of feature and target dictionary
         """
 
-        token = self._scene_loader.tokens[idx]
+        token = self._tokens[idx]
         features: Dict[str, torch.Tensor] = {}
         targets: Dict[str, torch.Tensor] = {}
 
@@ -278,7 +279,7 @@ class Dataset(torch.utils.data.Dataset):
 
             features, targets = self._load_scene_with_token(token)
         else:
-            scene = self._scene_loader.get_scene_from_token(self._scene_loader.tokens[idx])
+            scene = self._scene_loader.get_scene_from_token(token)
             agent_input = scene.get_agent_input()
             for builder in self._feature_builders:
                 features.update(builder.compute_features(agent_input))

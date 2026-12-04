@@ -71,8 +71,11 @@ class AbstractAgent(torch.nn.Module, ABC):
         for builder in self.get_feature_builders():
             features.update(builder.compute_features(agent_input))
 
-        # add batch dimension
-        features = {k: v.unsqueeze(0).cuda() for k, v in features.items()}
+        parameter = next(self.parameters(), None)
+        if parameter is None:
+            parameter = next(self.buffers(), None)
+        device = parameter.device if parameter is not None else torch.device("cpu")
+        features = {key: value.unsqueeze(0).to(device) for key, value in features.items()}
 
         # forward pass
         with torch.no_grad():

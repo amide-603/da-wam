@@ -2,16 +2,18 @@
 # Independent temporal reranking experiment; existing evaluation scripts unchanged.
 set -euo pipefail
 NAVSIM_V2_ROOT="${NAVSIM_V2_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-CONDA_ROOT="${CONDA_ROOT:-/home/myuser/miniconda3/envs/drive-jepa}"
+if [[ -n "${CONDA_ROOT:-}" ]]; then
+  export MODEL_ENV="${CONDA_ROOT}"
+fi
+source "${NAVSIM_V2_ROOT}/../environment/activate_model.sh"
 export OPENSCENE_DATA_ROOT="${OPENSCENE_DATA_ROOT:-/mnt/c2-worldmodel/training_data/OpenScene/dataset}"
 export NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-/mnt/c2-worldmodel/2639639/navsim_exp}"
-export NUPLAN_MAPS_ROOT="${OPENSCENE_DATA_ROOT}/maps"
+export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-${OPENSCENE_DATA_ROOT}/maps}"
 export NUPLAN_MAP_VERSION=nuplan-maps-v1.0
 export NAVSIM_DEVKIT_ROOT="${NAVSIM_V2_ROOT}"
-export PYTHONNOUSERSITE=1
-export PYTHONPATH="${NAVSIM_V2_ROOT}:${NAVSIM_V2_ROOT}/vjepa2:${PYTHONPATH:-}"
-export LD_LIBRARY_PATH="${CONDA_ROOT}/lib/python3.9/site-packages/torch/lib:${CONDA_ROOT}/lib:${LD_LIBRARY_PATH:-}"
-export NAVSIM_AGENT_CUDA=1 NAVSIM_GPU_WORKER_AFFINITY=1
+export PYTHONPATH="${NAVSIM_V2_ROOT}:${PYTHONPATH}"
+export NAVSIM_AGENT_CUDA="${NAVSIM_AGENT_CUDA:-1}"
+export NAVSIM_GPU_WORKER_AFFINITY="${NAVSIM_GPU_WORKER_AFFINITY:-${NAVSIM_AGENT_CUDA}}"
 SPLIT="${SPLIT:-navtest}"
 case "${SPLIT}" in
   navtest)
@@ -33,7 +35,7 @@ if [[ "${config_only}" == false ]]; then
   [[ -s "${CHECKPOINT_PATH}" && -d "${METRIC_CACHE_PATH}" ]]
 fi
 cd "${NAVSIM_V2_ROOT}"
-CUDA_VISIBLE_DEVICES="${GPU:-0,1}" "${CONDA_ROOT}/bin/python" -u \
+CUDA_VISIBLE_DEVICES="${GPU:-${CUDA_VISIBLE_DEVICES-0,1}}" "${MODEL_ENV}/bin/python" -u \
   "navsim/planning/script/${ENTRY}" --config-name=posttraj_temporal_v22 \
   "train_test_split=${SPLIT}" agent=drive_jepa_posttraj_v2_agent \
   "agent.checkpoint_path=${CHECKPOINT_PATH}" "metric_cache_path=${METRIC_CACHE_PATH}" \

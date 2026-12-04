@@ -26,4 +26,4 @@ export LR="${LR:-1e-6}"
 export CHECKPOINT_SAVE_TOP_K="${CHECKPOINT_SAVE_TOP_K:-3}"
 export EXPERIMENT_NAME="${EXPERIMENT_NAME:-PB_G_PostTraj_JointE15_SafetyFinal_CF128_3ep}"
 
-exec bash "${SCRIPT_DIR}/run_posttraj_future_stage2.sh"
+exec bash "${SCRIPT_DIR}/run_posttraj_future_stage2.sh" "$@"

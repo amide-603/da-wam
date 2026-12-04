@@ -26,6 +26,7 @@ if [[ -z "${CHECKPOINT_PATH}" || ! -f "${CHECKPOINT_PATH}" ]]; then
   exit 2
 fi
 
+CHECKPOINT_PATH="$(realpath -ms "${CHECKPOINT_PATH}")"
 SOURCE_CHECKPOINT_PATH="${CHECKPOINT_PATH}"
 # Hydra treats an unquoted '=' inside an override value as grammar. Lightning
 # checkpoint filenames use best_epoch=N.ckpt, so expose a grammar-safe path to
@@ -57,4 +58,4 @@ export EXPERIMENT_NAME="${EXPERIMENT_NAME:-PB_G_PostTrajFuture_Stage2_E2}"
 
 echo "POSTTRAJ STAGE 2 parent: ${SOURCE_CHECKPOINT_PATH}"
 echo "POSTTRAJ STAGE 2 Hydra-safe parent: ${CHECKPOINT_PATH}"
-exec bash "${SCRIPT_DIR}/run_posttraj_future_stageA.sh"
+exec bash "${SCRIPT_DIR}/run_posttraj_future_stageA.sh" "$@"

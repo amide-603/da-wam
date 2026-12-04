@@ -11,6 +11,22 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 
 默认 `MODEL_ENV=/home/myuser/miniconda3/envs/drive-jepa`。无需覆盖原环境。
 
+## PAI DSW 上运行 NAVSIM
+
+在本机激活共享模型环境后，设置数据根目录和一个可写的实验目录。当前数据只有 NAVSIM mini，因此下面的命令使用显式的 `navmini` 分割和独立的 mini 缓存目录。
+
+```bash
+source /mnt/workspace/gaoxuan/.tools/da-wam/activate.sh
+export OPENSCENE_DATA_ROOT=/mnt/workspace/gaoxuan/data
+export NAVSIM_EXP_ROOT="$PWD/outputs/navsim"
+export NAVSIM_SPLIT=navmini
+DRY_RUN=true CACHE_WORKERS=2 bash scripts/cache_navsim_v1.sh
+DRY_RUN=true TRAINER_ACCELERATOR=cpu TRAINER_DEVICES=1 DATALOADER_NUM_WORKERS=0 \
+  bash scripts/train_navsim.sh stage-a
+```
+
+实际运行 Stage A 前，设置 `VJEPA2_ROOT` 为包含 `app/vjepa_2_1` 的官方 V-JEPA 源码目录，设置 `PRETRAIN_PT_PATH` 为 V-JEPA 2.1 ViT-L 权重路径，并准备对应数据分割的特征和 metric 缓存。训练沿用官方的 anchor 伪目标，每个训练场景还需要 `anchors_scores_index/<log>/<scenario_type>/<token>/metric_cache.pkl.npy`，与 `train_metric_cache` 放在同一个根目录下。默认使用 GPU 和可见设备，可用 `TRAINER_DEVICES` 指定卡数。用 `DATALOADER_NUM_WORKERS` 和 `NAVSIM_SCORE_WORKERS` 分别调整每个训练进程的数据加载与在线评分并发。
+
 ## 新机器安装模型环境
 
 ```bash

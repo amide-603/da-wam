@@ -22,7 +22,10 @@ config = PDMScorerConfig( )
 scorer = PDMScorer(proposal_sampling, config)
 
 def get_scores(args):
-    return [get_sub_score(a["token"],a["poses"],a["test"]) for a in args]
+    return [
+        get_sub_score(a["token"], a["poses"], a["test"], load_anchor_indices=a.get("load_anchor_indices", True))
+        for a in args
+    ]
 
 def load_metric_cache(metric_cache_path) -> MetricCache:
     with lzma.open(metric_cache_path, "rb") as f:
@@ -45,10 +48,12 @@ def before_score(metric_cache: MetricCache, poses):
     return simulated_states
 
 
-def get_sub_score( metric_cache_path,poses,test):
+def get_sub_score(metric_cache_path, poses, test, *, load_anchor_indices=True):
     metric_cache: MetricCache = load_metric_cache(metric_cache_path)
-    scores_index_path = str(metric_cache_path).replace('train_metric_cache', 'anchors_scores_index')
-    scores_index = np.load(scores_index_path + '.npy')
+    scores_index = np.empty(0, dtype=np.int64)
+    if load_anchor_indices:
+        scores_index_path = str(metric_cache_path).replace('train_metric_cache', 'anchors_scores_index')
+        scores_index = np.load(scores_index_path + '.npy')
     simulated_states = before_score(metric_cache, poses)
 
     initial_ego_state = metric_cache.ego_state
