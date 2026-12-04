@@ -5,7 +5,7 @@ from .target_pair import build_current_future_pair
 
 
 def multihorizon_loss(model, pred, proposals, target_trajectory, future_cameras,
-                      offsets, normalize=True):
+                      offsets, normalize=True, *, use_mse=False):
     offsets = tuple(offsets)
     if offsets not in ((1,), (1, 2), (1, 2, 3), (1, 2, 3, 4)):
         raise ValueError("expected contiguous future offsets 1..H, H<=4")
@@ -18,6 +18,7 @@ def multihorizon_loss(model, pred, proposals, target_trajectory, future_cameras,
         raise ValueError(
             "full-candidate latent supervision requires offsets=(1,)"
         )
+    loss_fn = F.mse_loss if use_mse else F.l1_loss
     for j, offset in enumerate(offsets):
         frame = future_cameras[:, j].to(proposals.device)
         if frame.dtype == torch.uint8:
@@ -43,7 +44,7 @@ def multihorizon_loss(model, pred, proposals, target_trajectory, future_cameras,
             channels = predicted.shape[1]
             predicted = F.layer_norm(predicted.permute(0, 2, 3, 1), (channels,)).permute(0, 3, 1, 2)
             target = F.layer_norm(target.permute(0, 2, 3, 1), (channels,)).permute(0, 3, 1, 2)
-        losses.append(F.l1_loss(predicted, target.detach()))
+        losses.append(loss_fn(predicted, target.detach()))
         previous = frame
     # Fixed total weight in the caller, independent of horizon count.
     return torch.stack(losses).mean(), index, distance, losses

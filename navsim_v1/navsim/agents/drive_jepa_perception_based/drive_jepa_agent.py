@@ -9,7 +9,14 @@ import pytorch_lightning as pl
 import os
 from pathlib import Path
 import pickle
-from navsim.agents.drive_jepa_perception_based.drive_jepa_model import DriveJEPAModel 
+from navsim.agents.drive_jepa_perception_based.drive_jepa_model import DriveJEPAModel
+from .rz_deltawam import (
+    dynamic_halo_loss,
+    dynamic_zone_loss,
+    finalist_stage2_loss,
+    specialist_stage1_loss,
+    static_zone_loss,
+)
 from navsim.agents.drive_jepa_perception_based.drive_jepa_config import DriveJEPAConfig
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.planning.training.dataset import load_feature_target_from_pickle
@@ -284,7 +291,7 @@ class DriveJEPAAgent(AbstractAgent):
                     ),
                 )
 
-        if not self._cache_data and config.posttraj_stage2_enabled:
+        if not self._cache_data and config.posttraj_stage2_enabled and not config.rz_deltawam_enabled:
             if not self._checkpoint_path:
                 raise ValueError(
                     "PostTraj Stage 2 requires a Stage A checkpoint_path"
@@ -297,6 +304,14 @@ class DriveJEPAAgent(AbstractAgent):
             and self._checkpoint_path
         ):
             self.initialize()
+
+        if (
+            not self._cache_data
+            and not self._checkpoint_path
+            and config.rz_deltawam_enabled
+            and config.rz_warmstart_ckpt_path
+        ):
+            self._pad_model.load_rz_warmstart_checkpoint(config.rz_warmstart_ckpt_path)
 
     def set_posttraj_joint_epoch(self, epoch: int) -> float:
         """Set and return the scheduled external-anchor weight."""
@@ -457,7 +472,7 @@ class DriveJEPAAgent(AbstractAgent):
 
         target_trajectory = targets["trajectory"]
         proposals=proposals.detach()
-        load_anchor_indices = not test and not self._config.posttraj_stage2_enabled
+        load_anchor_indices = not test and (self._config.rz_deltawam_enabled or not self._config.posttraj_stage2_enabled)
 
         data_points = [
             {
@@ -465,6 +480,7 @@ class DriveJEPAAgent(AbstractAgent):
                 "poses": poses,
                 "test": test,
                 "load_anchor_indices": load_anchor_indices,
+                "include_rz": self._config.rz_deltawam_enabled,
             }
             for token, poses in zip(targets["token"], proposals.float().cpu().numpy())
         ]
@@ -486,6 +502,11 @@ class DriveJEPAAgent(AbstractAgent):
 
             return final_scores[:, 0].mean(), best_scores.mean(), final_scores, l2_2s.mean(), target_scores[:, 0]
         else:
+            if len(all_res[0]) == 6:
+                targets["_rz_gt"] = {
+                    key: torch.as_tensor(np.stack([res[4][key] for res in all_res]), device=proposals.device)
+                    for key in ("gt_static_risk", "gt_dyn_tubes", "gt_dyn_valid")
+                }
             key_agent_corners = torch.FloatTensor(np.stack([res[1] for res in all_res])).to(proposals.device)
 
             key_agent_labels = torch.BoolTensor(np.stack([res[2] for res in all_res])).to(proposals.device)
@@ -522,6 +543,8 @@ class DriveJEPAAgent(AbstractAgent):
         else:
             pred_area_loss = 0
 
+        if pred_logit is None:
+            return 0, 0, pred_ce_loss, pred_l1_loss, pred_area_loss
         sub_score_loss = self.bce_logit_loss(pred_logit, target_scores[..., -pred_logit.shape[-1]:])  # .mean()[..., -6:]
         if self._config.b2d and self._config.b2d_expert_selection:
             sub_score_loss = self.bce_logit_loss(pred_logit[..., :5], target_scores[..., :5])
@@ -542,22 +565,22 @@ class DriveJEPAAgent(AbstractAgent):
         return sub_score_loss, final_score_loss, pred_ce_loss, pred_l1_loss, pred_area_loss
 
     def diversity_loss(self, proposals):
+        if self._config.rz_deltawam_enabled:
+            proposals = proposals.float()
         dist = torch.linalg.norm(proposals[:, :, None] - proposals[:, None], dim=-1, ord=1).mean(-1)
+        if self._config.rz_deltawam_enabled:
+            diagonal = torch.eye(proposals.shape[1], device=dist.device, dtype=torch.bool).unsqueeze(0)
+            dist = dist + diagonal * 1e4
+        else:
+            dist = dist + (dist == 0)
+        return -dist.amin(1).amin(1).mean()
 
-        dist = dist + (dist == 0)
-
-        #dist[dist==0]=10000
-
-        inter_loss = -dist.amin(1).amin(1).mean()
-
-        return inter_loss
-    
     def trajectory_loss_anchors(self, proposal_list, target_trajectory, config, scores_index): 
         trajectory_loss = 0
 
         min_loss_list = []
         inter_loss_list = []
-        layers = proposal_list if config.b2d else proposal_list[:len(scores_index)]
+        layers = proposal_list if config.b2d or config.rz_deltawam_enabled else proposal_list[:len(scores_index)]
         for proposals_i in layers:
             min_loss = (
                 torch.linalg.norm(proposals_i - target_trajectory[:, None], dim=-1, ord=1)
@@ -688,9 +711,8 @@ class DriveJEPAAgent(AbstractAgent):
             device=scene_map.device,
             dtype=torch.float32,
         )
-        anchor_logits = self._pad_model.score_external_trajectories(
-            anchors, scene_map
-        )
+        score_kwargs = {"ego_status": pred["rz_ego_status"]} if self._config.rz_deltawam_enabled else {}
+        anchor_logits = self._pad_model.score_external_trajectories(anchors, scene_map, **score_kwargs)
         anchor_final_loss = F.binary_cross_entropy_with_logits(
             anchor_logits[..., 5].float(), anchor_targets[..., 5]
         )
@@ -1017,6 +1039,26 @@ class DriveJEPAAgent(AbstractAgent):
             "best_score": best_scores.mean(),
         }
 
+    def _rz_supervision(self, targets, pred, proposals, target_scores, expert_idx, config):
+        gt = targets["_rz_gt"]
+        zones, route = pred["rz_zone_dec"], pred["rz_route"]
+        losses = {
+            "rz_static_loss": static_zone_loss(zones, gt["gt_static_risk"]),
+            "rz_dynamic_loss": dynamic_zone_loss(zones, gt["gt_dyn_tubes"], gt["gt_dyn_valid"]),
+            "rz_halo_loss": dynamic_halo_loss(proposals, zones["R_dyn"], target_scores, expert_idx),
+            "rz_stage1_loss": specialist_stage1_loss(
+                pred["rz_stage1_logits"], target_scores, route["group_traj_idx"],
+                route["group_valid_mask"], config.rz_loss_stage1_rank_weight,
+            ),
+        }
+        weighted = (
+            config.rz_loss_static_weight * losses["rz_static_loss"]
+            + config.rz_loss_dyn_weight * losses["rz_dynamic_loss"]
+            + config.rz_loss_halo_weight * losses["rz_halo_loss"]
+            + config.rz_loss_stage1_weight * losses["rz_stage1_loss"]
+        )
+        return weighted, losses
+
     def pad_loss(self, targets: Dict[str, torch.Tensor], pred: Dict[str, torch.Tensor], config  ):
 
         proposals = pred["proposals"]
@@ -1026,7 +1068,7 @@ class DriveJEPAAgent(AbstractAgent):
         final_scores, best_scores, target_scores, gt_states, gt_valid, gt_ego_areas, scores_index = self.compute_score(
             targets, proposals, test=False)
 
-        if config.posttraj_stage2_enabled:
+        if config.posttraj_stage2_enabled and not config.rz_deltawam_enabled:
             return self.posttraj_stage2_loss(
                 targets, pred, final_scores, best_scores, target_scores
             )
@@ -1038,7 +1080,22 @@ class DriveJEPAAgent(AbstractAgent):
         # min_loss1 = min_loss_list[1]
         # inter_loss1 = inter_loss_list[1]
 
-        if "pred_logit" in pred.keys():
+        rz_metrics = {}
+        if config.rz_deltawam_enabled:
+            _, _, pred_ce_loss, pred_l1_loss, pred_area_loss = self.score_loss(
+                None, None, pred["pred_agents_states"], pred["pred_area_logit"],
+                target_scores, gt_states, gt_valid, gt_ego_areas,
+            )
+            rz_stage2_loss, sub_score_loss, rz_safety = finalist_stage2_loss(
+                pred["rz_elite_logits"], target_scores, pred["rz_elite_idx"]
+            )
+            final_score_loss = rz_safety.weighted_final_loss
+            expert_idx, _ = self._pad_model._future_predictor.match_proposals(proposals, target_trajectory)
+            rz_supervision, rz_metrics = self._rz_supervision(
+                targets, pred, proposals, target_scores, expert_idx, config
+            )
+            rz_metrics["rz_stage2_loss"] = rz_stage2_loss
+        elif "pred_logit" in pred:
             sub_score_loss, final_score_loss, pred_ce_loss, pred_l1_loss, pred_area_loss = self.score_loss(
                 pred["pred_logit"],pred["pred_logit2"],
                 pred["pred_agents_states"], pred["pred_area_logit"]
@@ -1064,13 +1121,15 @@ class DriveJEPAAgent(AbstractAgent):
             "_posttraj_joint_safe_final_rank_weight",
             config.posttraj_safe_final_rank_weight,
         ))
-        generated_safety = zero_safety_hard_output(safety_reference)
+        generated_safety = rz_safety if config.rz_deltawam_enabled else zero_safety_hard_output(safety_reference)
         generated_safe_rank = zero_safe_final_ranking_output(
             safety_reference
         )
         joint_safety_scale = safety_reference.detach() * 0.0
         generated_final_objective = final_score_loss
-        if config.posttraj_safety_hard_enabled:
+        if config.rz_deltawam_enabled:
+            joint_safety_scale = safety_reference.new_ones(())
+        elif config.posttraj_safety_hard_enabled:
             if "pred_logit" not in pred:
                 raise RuntimeError(
                     "final-only safety training requires pred_logit"
@@ -1099,7 +1158,7 @@ class DriveJEPAAgent(AbstractAgent):
                     - final_score_loss
                 )
             )
-        if joint_safe_final_rank_weight > 0.0:
+        if joint_safe_final_rank_weight > 0.0 and not config.rz_deltawam_enabled:
             if "pred_logit" not in pred:
                 raise RuntimeError(
                     "safe final ranking requires pred_logit"
@@ -1124,10 +1183,13 @@ class DriveJEPAAgent(AbstractAgent):
         else:
             bev_semantic_loss = 0
 
+        score_objective = (
+            rz_supervision + rz_stage2_loss if config.rz_deltawam_enabled else
+            config.sub_score_weight * sub_score_loss + config.final_score_weight * generated_final_objective
+        )
         loss = (
                 config.trajectory_weight * trajectory_loss
-                + config.sub_score_weight * sub_score_loss
-                + config.final_score_weight * generated_final_objective
+                + score_objective
                 + config.pred_ce_weight * pred_ce_loss
                 + config.pred_l1_weight * pred_l1_loss
                 + config.pred_area_weight * pred_area_loss
@@ -1152,9 +1214,28 @@ class DriveJEPAAgent(AbstractAgent):
             )
             future_cameras = select_future_camera_features(targets, requested_offsets)
             from .posttraj_future.multihorizon import multihorizon_loss
+            if config.rz_deltawam_enabled:
+                z_bar_all = pred["candidate_future_tokens"]
+                batch_idx = torch.arange(proposals.shape[0], device=proposals.device)
+                needs_recompute = (~pred["rz_evaluated_mask"][batch_idx, expert_idx]) | (
+                    pred["rz_delta_eff"][batch_idx, expert_idx] < 1e-2
+                )
+                expert_tokens = self._pad_model.recompute_expert_non_zero_delta(
+                    proposals=proposals,
+                    kv_mem=pred["rz_kv_mem"],
+                    primary_group_idx=pred["rz_primary_group"],
+                    i_exp=expert_idx,
+                    min_delta_m=config.rz_min_expert_delta_m,
+                )
+                expert_slot = torch.arange(proposals.shape[1], device=proposals.device)[None, :] == expert_idx[:, None]
+                replace = (expert_slot & needs_recompute[:, None])[..., None, None]
+                pred = dict(pred)
+                pred["candidate_future_tokens"] = torch.where(replace, expert_tokens[:, None], z_bar_all)
             future_loss, future_matched_index, matched_distance, horizon_losses = multihorizon_loss(
                 self._pad_model, pred, proposals, target_trajectory,
-                future_cameras, requested_offsets, config.posttraj_future_layernorm_target)
+                future_cameras, requested_offsets, config.posttraj_future_layernorm_target,
+                use_mse=config.rz_deltawam_enabled,
+            )
             future_matched_distance = matched_distance.detach().mean()
             pred["future_matched_index"] = future_matched_index
             loss = loss + config.posttraj_future_loss_weight * future_loss
@@ -1225,7 +1306,9 @@ class DriveJEPAAgent(AbstractAgent):
         )
         loss = (
             loss
-            + joint_safety_rank_weight * safety_rank_loss
+            + joint_safety_rank_weight * (
+                joint_anchor_weight * anchor_safety.rank_loss if config.rz_deltawam_enabled else safety_rank_loss
+            )
             + joint_safe_final_rank_weight * safe_final_rank_loss
         )
 
@@ -1239,7 +1322,7 @@ class DriveJEPAAgent(AbstractAgent):
             "trajectory_loss": trajectory_loss,
             'sub_score_loss': sub_score_loss,
             "sub_score_loss_contribution": (
-                config.sub_score_weight * sub_score_loss
+                (0.5 if config.rz_deltawam_enabled else config.sub_score_weight) * sub_score_loss
             ),
             'final_score_loss': generated_final_objective,
             "generated_final_bce": final_score_loss,
@@ -1255,6 +1338,7 @@ class DriveJEPAAgent(AbstractAgent):
             "score": score,
             "best_score": best_score,
             "future_loss": future_loss,
+            **rz_metrics,
             **{f"future_loss_h{j+1}": value for j, value in enumerate(horizon_losses)},
             "future_matched_distance": future_matched_distance,
             "joint_anchor_weight": joint_anchor_weight,
@@ -1328,6 +1412,16 @@ class DriveJEPAAgent(AbstractAgent):
         return self.pad_loss(targets, pred, self._config)
 
     def get_optimizers(self):
+        if self._config.rz_deltawam_enabled:
+            backbone, model = [], []
+            for name, parameter in self._pad_model.named_parameters():
+                if parameter.requires_grad:
+                    (backbone if name.startswith("_backbone.") else model).append(parameter)
+            return torch.optim.Adam(
+                [{"params": backbone, "lr": self._lr * self._config.encoder_lr_scale},
+                 {"params": model, "lr": self._lr}],
+                lr=self._lr,
+            )
         if self._config.freeze_encoder or self._config.use_lora:
             return torch.optim.Adam([
                 {'params': [p for p in self._pad_model.parameters() if p.requires_grad], 'lr': self._lr},
@@ -1346,7 +1440,7 @@ class DriveJEPAAgent(AbstractAgent):
         callbacks = []
         if (
             self._config.posttraj_future_enabled
-            and not self._config.posttraj_stage2_enabled
+            and (self._config.rz_deltawam_enabled or not self._config.posttraj_stage2_enabled)
         ):
             callbacks.append(FutureTargetEMACallback())
         if self._config.posttraj_joint_enabled:

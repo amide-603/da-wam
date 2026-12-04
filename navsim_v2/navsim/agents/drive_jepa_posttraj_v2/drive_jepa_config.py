@@ -225,6 +225,54 @@ class DriveJEPAConfig:
     bev_down_sample_factor: int = 4
     bev_upsample_factor: int = 2
 
+    # ================= RZ-DeltaWAM Configuration =================
+    rz_deltawam_enabled: bool = False
+    rz_warmstart_ckpt_path: str = ""          # Optional path to navsim_final.ckpt for 32->256 warm-start
+    rz_freeze_backbone_all: bool = False      # False = Stage-A LoRA+EMA joint training; True = frozen backbone fast mode
+    rz_freeze_generator: bool = False         # True only for frozen-generator Stage-2-style calibration
+
+    # Heterogeneous Risk Zones (3 Static Grids + 7 Dynamic Tubes + G_0 = 11 Groups)
+    rz_num_static_zones: int = 3              # 0: Left/Oncoming, 1: Right Curb, 2: Static Obstacle/Stop-Line
+    rz_num_dynamic_zones: int = 7             # Up to 7 dynamic threatening agents
+    rz_bev_x_min: float = 0.0                 # Ego rear-axle forward [0.0, 80.0] m
+    rz_bev_x_max: float = 80.0
+    rz_bev_y_min: float = -32.0               # Ego rear-axle left [-32.0, +32.0] m
+    rz_bev_y_max: float = 32.0
+    rz_bev_h: int = 80                        # 1.0 m/cell along +x
+    rz_bev_w: int = 64                        # 1.0 m/cell along +y
+    rz_decoder_layers: int = 2
+    rz_spotlight_topk: int = 32               # Top-32 scene tokens per risk zone
+
+    # Continuous-Time Swept-Segment Routing & L=96 Truncation
+    rz_zone_active_thresh: float = 0.30       # Sleep threshold on pi_static / pi_dyn
+    rz_route_risk_thresh: float = 0.20        # Max risk < 0.20 across all 10 zones -> G_0 (Group 0)
+    rz_max_zones_per_traj: int = 3            # Top-3 active risk zones per non-free trajectory
+    rz_max_group_cap: int = 96                # Max trajectories L entering P_delta per group
+    rz_boundary_keep: int = 80                # Lowest-phi boundary candidates kept when C_g > 96 (96-80=16 hard-neg)
+
+    # Local-Manifold World Model (P_base + P_delta) & PostRolloutSA
+    rz_p_base_layers: int = 2                 # Depth of Medoid-Anchor P_base decoder
+    rz_p_delta_layers: int = 1                # Depth of candidate-isolated P_delta decoder
+    rz_post_sa_layers: int = 1                # Depth of pure-residual PostRolloutSA in Stage 1
+    rz_softmin_beta: float = 4.0              # Risk-weighted Softmin temperature for z_bar_all fusion
+    rz_min_expert_delta_m: float = 0.15       # Minimum xy ADE (m) for non-degenerate i_exp anchor in pad_loss
+
+    # Wooden-Barrel Veto, Dynamic 48-Slot Quota, & Stage-2 Holistic Arbitrator
+    rz_veto_power: float = 0.50               # Exponent in sqrt(s_{i,g} * s_i^min)
+    rz_pass_score_thresh: float = 0.30        # Stage-1 survival floor for quota eligibility
+    rz_max_zone_survival_ratio: float = 0.50  # Per-risk-zone cap: ceil(0.50 * count_eval_non_hn)
+    rz_stage2_budget: int = 48                # Deduplicated finalist count M_stage2
+    rz_stage2_layers: int = 2                 # Quality-Biased SA + 512-token full-scene CA layers
+    rz_stage2_quality_gamma: float = 0.50     # Log-survival quality bias scale in Stage-2 SA
+    rz_stage1_residual_alpha: float = 0.30    # Stage-1 logit bypass weight into Stage-2 utility logit
+
+    # Loss Weights (Minimal Closed-Loop: NO inverse-dynamics or clearance probe heads)
+    rz_loss_static_weight: float = 1.0
+    rz_loss_dyn_weight: float = 1.0
+    rz_loss_halo_weight: float = 0.5
+    rz_loss_stage1_weight: float = 1.0
+    rz_loss_stage1_rank_weight: float = 0.2
+
     @property
     def bev_semantic_frame(self) -> Tuple[int, int]:
         return (self.bev_pixel_height, self.bev_pixel_width)

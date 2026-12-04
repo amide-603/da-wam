@@ -31,8 +31,8 @@ class DriveJEPAPostTrajV2Agent(AbstractAgent):
         super().__init__(config.trajectory_sampling)
         if cache_data:
             raise ValueError("PostTraj v2 is inference-only and cannot cache data")
-        if not config.posttraj_future_enabled:
-            raise ValueError("PostTraj v2 requires posttraj_future_enabled=True")
+        if not (config.posttraj_future_enabled or config.rz_deltawam_enabled):
+            raise ValueError("PostTraj v2 requires the post-trajectory future or RZ-DeltaWAM path")
         self._config = config
         self._lr = float(lr)
         self._checkpoint_path = checkpoint_path
@@ -47,21 +47,31 @@ class DriveJEPAPostTrajV2Agent(AbstractAgent):
         checkpoint: Dict[str, Any] = torch.load(
             self._checkpoint_path,
             map_location="cpu",
+            weights_only=False,
         )
         state_dict = checkpoint.get("state_dict", checkpoint)
+        lightning_prefix = "agent._pad_model."
         remapped = {
-            key.replace("agent._pad_model", "_pad_model", 1): value
+            key[len(lightning_prefix):]: value
             for key, value in state_dict.items()
-            if key.startswith("agent._pad_model")
+            if key.startswith(lightning_prefix)
         }
-        if not remapped:
-            raise KeyError(
-                "checkpoint has no agent._pad_model parameters: "
-                f"{self._checkpoint_path}"
-            )
-        # Strict loading is intentional: the v2 result must use the exact v1
-        # PostTraj scorer rather than silently initializing new parameters.
-        self.load_state_dict(remapped, strict=True)
+        if self._config.rz_deltawam_enabled:
+            agent_prefix = "_pad_model."
+            if not remapped:
+                remapped = {
+                    key[len(agent_prefix):]: value
+                    for key, value in state_dict.items()
+                    if key.startswith(agent_prefix)
+                } or state_dict
+            self._pad_model.load_state_dict(remapped, strict=True)
+        else:
+            if not remapped:
+                raise KeyError(
+                    "checkpoint has no agent._pad_model parameters: "
+                    f"{self._checkpoint_path}"
+                )
+            self.load_state_dict({f"_pad_model.{key}": value for key, value in remapped.items()}, strict=True)
 
     def get_sensor_config(self) -> SensorConfig:
         return SensorConfig(

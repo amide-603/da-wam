@@ -1,4 +1,9 @@
-import torch
+from typing import Dict
+
+import shapely
+from shapely.ops import substring
+from scipy.ndimage import distance_transform_edt
+from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 
 from navsim.planning.metric_caching.metric_cache import MetricCache
 from navsim.planning.simulation.planner.pdm_planner.simulation_v2.pdm_simulator import PDMSimulator
@@ -23,7 +28,11 @@ scorer = PDMScorer(proposal_sampling, config)
 
 def get_scores(args):
     return [
-        get_sub_score(a["token"], a["poses"], a["test"], load_anchor_indices=a.get("load_anchor_indices", True))
+        get_sub_score(
+            a["token"], a["poses"], a["test"],
+            load_anchor_indices=a.get("load_anchor_indices", True),
+            include_rz=a.get("include_rz", False),
+        )
         for a in args
     ]
 
@@ -48,7 +57,95 @@ def before_score(metric_cache: MetricCache, poses):
     return simulated_states
 
 
-def get_sub_score(metric_cache_path, poses, test, *, load_anchor_indices=True):
+def extract_rz_targets(metric_cache: MetricCache, scorer: PDMScorer) -> Dict[str, np.ndarray]:
+    """Rasterize scene supervision from the existing NAVSIM v1 metric cache."""
+    rear = metric_cache.ego_state.rear_axle
+    origin = np.array((rear.x, rear.y))
+    c, s = np.cos(rear.heading), np.sin(rear.heading)
+    world_to_ego = np.array(((c, -s), (s, c)))
+    x, y = np.meshgrid(0.5 + np.arange(80), -31.5 + np.arange(64), indexing="ij")
+    xy_world = np.stack((x, y), axis=-1) @ world_to_ego.T + origin
+    points = shapely.points(xy_world.reshape(-1, 2))
+    point_indices, _ = metric_cache.drivable_area_map.query(points, predicate="within")
+    drivable = np.zeros(points.shape, dtype=bool)
+    drivable[point_indices] = True
+    drivable = drivable.reshape(x.shape)
+
+    centerline = getattr(metric_cache.centerline, "linestring", metric_cache.centerline)
+    progress = shapely.line_locate_point(centerline, points)
+    route_xy = shapely.get_coordinates(shapely.line_interpolate_point(centerline, progress))
+    lo, hi = np.clip(progress - 0.25, 0, centerline.length), np.clip(progress + 0.25, 0, centerline.length)
+    tangent = shapely.get_coordinates(shapely.line_interpolate_point(centerline, hi))
+    tangent -= shapely.get_coordinates(shapely.line_interpolate_point(centerline, lo))
+    delta = xy_world.reshape(-1, 2) - route_xy
+    signed_lat = (tangent[:, 0] * delta[:, 1] - tangent[:, 1] * delta[:, 0]).reshape(x.shape)
+
+    observation = scorer._observation
+    occupancy = observation[0]
+    obstacles = np.zeros(points.shape, dtype=bool)
+    stat_types = {TrackedObjectType.BARRIER, TrackedObjectType.TRAFFIC_CONE,
+                  TrackedObjectType.CZONE_SIGN, TrackedObjectType.GENERIC_OBJECT}
+    dyn_types = {TrackedObjectType.VEHICLE, TrackedObjectType.PEDESTRIAN, TrackedObjectType.BICYCLE}
+    tracks = []
+    future_maps = [observation[step] for step in range(5, 41, 5)]
+    ego_progress = centerline.project(shapely.Point(origin))
+    future_line = substring(centerline, ego_progress, centerline.length)
+
+    for token in occupancy.tokens:
+        obj = observation.unique_objects.get(token)
+        if obj is None:
+            continue
+        if obj.tracked_object_type in stat_types:
+            obstacles |= shapely.contains(occupancy[token], points)
+        if obj.tracked_object_type not in dyn_types:
+            continue
+
+        # Cached future observations contain ordered box polygons, not SE2
+        # records. Follow the same edge from the original box to recover yaw.
+        initial_polygon = occupancy[token]
+        initial_edge = _polygon_edge_heading(initial_polygon)
+        pose = _tube_pose(initial_polygon, obj, initial_edge, rear.heading, origin, world_to_ego)
+        poses = []
+        for frame in future_maps:
+            if token in frame.token_to_idx:
+                pose = _tube_pose(frame[token], obj, initial_edge, rear.heading, origin, world_to_ego)
+            poses.append(pose)
+        tube = np.asarray(poses, dtype=np.float32)
+        in_roi = (tube[:, 0] >= -8.0) & (tube[:, 0] <= 80.0) & (np.abs(tube[:, 1]) <= 32.0)
+        if in_roi.any():
+            world_points = tube[:, :2].astype(np.float64) @ world_to_ego.T + origin
+            distance = shapely.distance(future_line, shapely.points(world_points)).min()
+            tracks.append((distance, token, tube))
+
+    violations = (~drivable & (signed_lat >= 0), ~drivable & (signed_lat < 0), obstacles.reshape(x.shape))
+    static = np.zeros((3, 80, 64), dtype=np.float32)
+    for zone, violation in enumerate(violations):
+        if violation.any():
+            distance = distance_transform_edt(~violation)
+            static[zone] = np.exp(-distance ** 2 / (2 * 1.2 ** 2))
+
+    tubes = np.zeros((7, 8, 5), dtype=np.float32)
+    valid = np.zeros(7, dtype=bool)
+    for i, (_, _, tube) in enumerate(sorted(tracks, key=lambda item: item[:2])[:7]):
+        tubes[i] = tube
+        valid[i] = True
+    return {"gt_static_risk": static, "gt_dyn_tubes": tubes, "gt_dyn_valid": valid}
+
+
+def _polygon_edge_heading(polygon) -> float:
+    vertices = np.asarray(polygon.exterior.coords)
+    edge = vertices[1] - vertices[0]
+    return np.arctan2(edge[1], edge[0])
+
+
+def _tube_pose(polygon, obj, initial_edge, ego_heading, origin, rotation):
+    center = np.asarray(polygon.centroid.coords)[0]
+    x, y = (center - origin) @ rotation
+    yaw = obj.center.heading + _polygon_edge_heading(polygon) - initial_edge - ego_heading
+    return x, y, np.arctan2(np.sin(yaw), np.cos(yaw)), obj.box.length, obj.box.width
+
+
+def get_sub_score(metric_cache_path, poses, test, *, load_anchor_indices=True, include_rz=False):
     metric_cache: MetricCache = load_metric_cache(metric_cache_path)
     scores_index = np.empty(0, dtype=np.int64)
     if load_anchor_indices:
@@ -86,7 +183,10 @@ def get_sub_score(metric_cache_path, poses, test, *, load_anchor_indices=True):
                      ego_progress,time_to_collision_within_bound,comfort,final_scores
                      ],axis=-1)#[:,None]
 
+    rz_gt = None
     if not test:
+        if include_rz:
+            rz_gt = extract_rz_targets(metric_cache, scorer)
         for i in range(len(scores)):
             # proposal_collided_track_ids=scorer.proposal_collided_track_ids[i]
             proposal_fault_collided_track_ids = scorer.proposal_fault_collided_track_ids[i]
@@ -125,4 +225,6 @@ def get_sub_score(metric_cache_path, poses, test, *, load_anchor_indices=True):
 
         key_agent_corners=key_agent_corners.dot(mat)
 
-    return scores,key_agent_corners,key_agent_labels,ego_areas, scores_index
+    if rz_gt is not None:
+        return scores, key_agent_corners, key_agent_labels, ego_areas, rz_gt, scores_index
+    return scores, key_agent_corners, key_agent_labels, ego_areas, scores_index
