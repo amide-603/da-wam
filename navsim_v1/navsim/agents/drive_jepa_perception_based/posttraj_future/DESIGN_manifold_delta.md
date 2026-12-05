@@ -418,9 +418,3 @@ def compute_trajectory(self, agent_input)   # 混合开关关闭时调用 super(
     - m7：见 `min_gain`。
     - 其余 MINOR 见实验目录 scratch/review。
 
-14. **Iter1（分支 `exp/iter1-k32-online`，单变量：在线提案的 medoid 数 K）**
-    - 诊断依据（Phase 4 Step 4.1）：K=8 时，32 条在线提案里有 24 条是非 medoid 行，它们的 token 由 `z_base[k] + Δ` 推断，因此 p32 选择受到 medoid 量化误差的影响。另外，Δ 在训练中学成了"非 medoid 降分器"，使 tangent scorer 有约 90% 的选择塌缩到 medoid。
-    - 改动：M1 launcher `run_mdwm_e1_m1.sh` 把默认 `POSTTRAJ_MANIFOLD_NUM_MEDOIDS` 改为 P=32，E2、E3、E4 launcher 均继承这一默认值。
-    - K=P 时的效果：每条在线提案都是自己的 medoid，满足 Δ≡0、`tangent_prop`≡0，打分直接使用精确的 P_base token。流形增量与切空间打分只作用于训练锚点和推理锚点，单测见 `test_iter1_*`。
-    - `DriveJEPAConfig.posttraj_manifold_num_medoids` 的默认值保持 8 不变。开关关闭时它不生效；已训练 run 的 `config.yaml` 显式记录了 K，评测时仍按训练时的 K 运行。
-    - 是否保留以 minitest256 同配置对比为准，结论记录在实验目录 `PROGRESS.md` 与最终报告中。
