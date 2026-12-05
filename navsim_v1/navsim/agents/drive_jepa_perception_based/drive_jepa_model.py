@@ -247,17 +247,10 @@ class DriveJEPAModel(nn.Module):
                 return self.scorer.score_anchors_tangent(arol_chunk, state.tangent)
             # Legacy anchor scorer (folded scene attention).
             scene_sg = state.scene_map.detach()
-            if config.posttraj_manifold_anchor_pose_source == "external":
-                # Iter2: the anchor's own adapter pose tokens instead of the
-                # nearest proposal's native q (no score inheritance).
-                ref_pose = self.scorer.external_pose_tokens(
-                    chunk_anchors, scene_sg
-                )
-            else:
-                q_sg = state.pose_tokens.detach()
-                ref_pose = gather_rows(
-                    q_sg, chunk_nearest.to(device=q_sg.device, dtype=torch.long)
-                )
+            q_sg = state.pose_tokens.detach()
+            ref_pose = gather_rows(
+                q_sg, chunk_nearest.to(device=q_sg.device, dtype=torch.long)
+            )
             F_ext = None
             if config.posttraj_full_candidate_latent:
                 F_ext = FH.compose_full_latents(

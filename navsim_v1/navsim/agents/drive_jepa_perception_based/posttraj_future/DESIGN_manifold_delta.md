@@ -25,7 +25,6 @@
 | `posttraj_manifold_kmedoids_iters` | int | 3 | K-Medoids 固定迭代次数（≥0） | geometry |
 | `posttraj_manifold_lr_scale` | float | 1.0 | `MANIFOLD_PARAM_PREFIXES` 参数组的 lr 倍数 | agent optim/callback |
 | `posttraj_manifold_distill_weight` | float | 0.0 | 可选（新增）：z_prop 对 sg(P_base 全量 32 条) 的 LN-L1 蒸馏 | agent |
-| `posttraj_manifold_anchor_pose_source` | str | 'nearest' | Iter2：legacy scorer 路径上 manifold 锚点（训练锚点与混合池锚点）的 pose token 来源，'nearest' 借最近在线提案的 native q（原行为），'external' 改用 `scorer.external_pose_tokens(锚点, sg(scene))`（见 §8.15） | model |
 | `posttraj_bi_anchor_jepa_enabled` | bool | False | M2-A 开关 | agent/multihorizon |
 | `posttraj_bi_anchor_jepa_weight` | float | 0.1 | `loss_jepa_bi` 权重（Stage 1/2 均生效） | agent |
 | `posttraj_bi_anchor_path_weight` | float | 0.05 | `L_path` 权重 | agent |
@@ -419,11 +418,3 @@ def compute_trajectory(self, agent_input)   # 混合开关关闭时调用 super(
     - m7：见 `min_gain`。
     - 其余 MINOR 见实验目录 scratch/review。
 
-14. **Iter1（K=32，已回滚）**：把 M1 launcher 的默认 K 改为 32（commit 7f316e5）后，在 minitest256 门禁上 EPDMS 净下降（p32 三对均值 −0.0023），NC/DAC/TTC 有个别退化；而且 K=32 训练出的 manifold 锚点几乎不再被选中，K=8 时混合池的增益也随之消失。该改动已由 801fdd1 回滚，K 默认仍为 8，细节见实验目录 PROGRESS.md。
-
-15. **Iter2（分支 `exp/iter2-anchor-ext-pose`，单变量：manifold 锚点的 pose token 来源）**
-    - 诊断依据（E1 诊断建议 ⑤）：锚点借最近在线提案的 native q 打分会继承该提案的分数（E0-S2 权重下全局锚点 bias +0.311，锚点预测与最近提案预测的相关为 0.939，而两者 GT 的相关只有 0.304），换成 external pose token 后 bias 为 −0.005、相关 0.313、选锚率 0.03。
-    - 改动：新增 `posttraj_manifold_anchor_pose_source`（默认 'nearest'，与原行为逐位一致）；取 'external' 时，`_score_anchor_logits` 的 legacy 分支以 `scorer.external_pose_tokens(anchors, sg(scene))` 作为 ref_pose，训练锚点（anchor 损失；cf 头只读 Δ_ext，不受影响）与混合池锚点（h256/h1024）共用这一处，z_ext 仍为 sg(z_prop)[k]+Δ_ext，不新增任何参数或 state_dict 键。
-    - 校验：取值只能是 'nearest' 或 'external'；'external' 要求 manifold 开启，且与 tangent scorer（其锚点打分不读 pose token）和 refine（Top-M 含在线提案，external pose 会让零偏移下不再复现其 native q 分数，破坏纯残差契约）互斥，违规时 raise。
-    - 训练：Stage 2 下 `scorer.trajectory_embed`、`scorer.external_scene_proj`、`scorer.external_temporal_pos` 本来就可训练，且在基础 lr 组（不乘 `posttraj_manifold_lr_scale`）；取 'external' 时它们接收锚点损失梯度，§5 中"external_* 在 manifold 下始终未使用"仅对 'nearest' 成立。
-    - launcher 默认仍为 'nearest'，队列用 `POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE=external` 开启（`run_posttraj_future_stageA.sh` 透传），单测见 `test_iter2_*`。
