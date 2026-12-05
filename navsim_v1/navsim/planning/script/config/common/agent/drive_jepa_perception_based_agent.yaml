@@ -67,6 +67,41 @@ config:
   posttraj_joint_unsafe_final_weight_schedule: []
   posttraj_joint_safety_rank_weight_schedule: []
   posttraj_joint_safe_final_rank_weight_schedule: []
+  posttraj_manifold_delta_enabled: false
+  posttraj_manifold_num_medoids: 8
+  posttraj_manifold_delta_layers: 1
+  posttraj_manifold_lowrank_dim: 8
+  posttraj_manifold_kmedoids_iters: 3
+  posttraj_manifold_lr_scale: 1.0
+  posttraj_manifold_distill_weight: 0.0
+  posttraj_bi_anchor_jepa_enabled: false
+  posttraj_bi_anchor_jepa_weight: 0.1
+  posttraj_bi_anchor_path_weight: 0.05
+  posttraj_bi_anchor_r1_min: 0.2
+  posttraj_bi_anchor_r1_max: 1.0
+  posttraj_bi_anchor_r2_min: 1.0
+  posttraj_bi_anchor_r2_max: 2.5
+  posttraj_cf_delta_align_weight: 0.0
+  posttraj_cf_delta_safety_flip_weight: 3.0
+  posttraj_cf_antisym_weight: 0.0
+  posttraj_tangent_diff_scorer_enabled: false
+  posttraj_intra_sa_layers: 1
+  posttraj_hybrid_infer_enabled: false
+  posttraj_hybrid_infer_num_anchors: 224
+  posttraj_hybrid_infer_num_global: 96
+  posttraj_hybrid_infer_chunk_size: 256
+  posttraj_tangent_refine_mode: 'none'
+  posttraj_tangent_refine_topk: 4
+  posttraj_tangent_refine_steps: 2
+  posttraj_tangent_refine_lr: 0.08
+  posttraj_tangent_refine_max_shift_m: 0.6
+  posttraj_tangent_refine_max_yaw_rad: 0.15
+  posttraj_tangent_refine_tr_weight: 0.5
+  posttraj_tangent_refine_jerk_weight: 0.2
+  posttraj_tangent_refine_safety_weight: 2.0
+  posttraj_tangent_refine_safety_tol: 0.01
+  posttraj_tangent_refine_min_gain: 0.0
+  posttraj_tangent_scorer_distill_weight: 0.0
 
 checkpoint_path: ''
 lr: 1e-4

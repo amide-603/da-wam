@@ -35,6 +35,7 @@ class Stage2AnchorSample:
     score_gaps: np.ndarray
     is_local_hard: np.ndarray
     buckets: np.ndarray
+    nearest_proposals: np.ndarray  # int64, shape [A], value in [0,P)
 
     @property
     def local_hard_count(self) -> int:
@@ -261,6 +262,7 @@ class PostTrajStage2Sampler:
             score_gaps=final_gaps,
             is_local_hard=is_hard,
             buckets=buckets,
+            nearest_proposals=nearest_proposals.astype(np.int64),
         )
 
 

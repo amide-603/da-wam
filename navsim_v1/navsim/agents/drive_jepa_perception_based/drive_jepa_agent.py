@@ -1,4 +1,4 @@
-from typing import Any, List, Dict, NamedTuple, Union
+from typing import Any, List, Dict, NamedTuple, Optional, Union
 import hashlib
 
 import numpy as np
@@ -22,7 +22,7 @@ from navsim.agents.drive_jepa_perception_based.drive_jepa_features import (
     select_future_camera_features,
 )
 from navsim.agents.transfuser.transfuser_loss import _agent_loss
-from .posttraj_future import build_current_future_pair
+from .posttraj_future import build_current_future_pair, MANIFOLD_PARAM_PREFIXES
 from .score_module.posttraj_stage2_sampler import (
     PostTrajStage2Sampler,
     Stage2SamplerConfig,
@@ -58,6 +58,12 @@ class PostTrajAnchorLossOutput(NamedTuple):
     noc_failure_count: torch.Tensor
     dac_failure_count: torch.Tensor
     ttc_only_count: torch.Tensor
+    # Manifold extras – None when manifold is disabled.
+    cf_delta_loss: Optional[torch.Tensor] = None
+    cf_antisym_loss: Optional[torch.Tensor] = None
+    cf_safety_flip_rate: Optional[torch.Tensor] = None
+    delta_z_norm_local_hard: Optional[torch.Tensor] = None
+    delta_z_norm_balanced: Optional[torch.Tensor] = None
 
 
 def posttraj_joint_weight(
@@ -144,7 +150,10 @@ class PostTrajStage2ScheduleCallback(pl.Callback):
         )[-1]
         for optimizer in trainer.optimizers:
             for param_group in optimizer.param_groups:
-                param_group["lr"] = learning_rate
+                # Honor per-group lr_scale (manifold group gets lr*scale).
+                param_group["lr"] = learning_rate * param_group.get(
+                    "lr_scale", 1.0
+                )
 
 
 class DriveJEPAAgent(AbstractAgent):
@@ -387,16 +396,78 @@ class DriveJEPAAgent(AbstractAgent):
 
     def initialize(self) -> None:
         """Inherited, see superclass."""
+        if self._checkpoint_path == "":
+            return
+        state_dict: Dict[str, Any] = torch.load(
+            self._checkpoint_path, map_location="cpu"
+        )["state_dict"]
+        mapped = {
+            key.replace("agent._pad_model", "_pad_model"): value
+            for key, value in state_dict.items()
+        }
 
-        if self._checkpoint_path != "":
-            state_dict: Dict[str, Any] = torch.load(
-                self._checkpoint_path, map_location="cpu"
-            )["state_dict"]
-            mapped = {
-                key.replace("agent._pad_model", "_pad_model"): value
-                for key, value in state_dict.items()
-            }
+        # Determine whether the model carries new manifold parameters.
+        has_manifold = getattr(
+            self._config, "posttraj_manifold_delta_enabled", False
+        )
+        has_tangent = getattr(
+            self._config, "posttraj_tangent_diff_scorer_enabled", False
+        )
+        if not (has_manifold or has_tangent):
+            # No new parameters – strict load preserves exact ckpt compatibility.
             self.load_state_dict(mapped, strict=True)
+            return
+
+        # Soft load: manifold params are absent in the base ckpt and get their
+        # zero / default initialization.
+        result = self.load_state_dict(mapped, strict=False)
+
+        # Unexpected keys mean the ckpt has keys the model doesn't expect
+        # (e.g., ckpt from a newer model loaded onto a disabled config).
+        if result.unexpected_keys:
+            raise RuntimeError(
+                f"Checkpoint has unexpected keys (manifold config mismatch): "
+                f"{result.unexpected_keys[:10]}"
+            )
+
+        # Every missing key must belong to a known manifold prefix.
+        valid_prefixes = tuple(
+            "_pad_model." + p for p in MANIFOLD_PARAM_PREFIXES
+        )
+        invalid_missing = [
+            k for k in result.missing_keys
+            if not k.startswith(valid_prefixes)
+        ]
+        if invalid_missing:
+            raise RuntimeError(
+                f"Missing non-manifold keys during initialization "
+                f"(checkpoint / config mismatch): {invalid_missing[:10]}"
+            )
+
+        # If the checkpoint already contains some manifold keys, all model-expected
+        # manifold keys must be present (e.g., loading an E1 ckpt with an E3 config
+        # would silently zero-initialize M3 params – disallow that).
+        ckpt_has_manifold = any(
+            k.startswith(valid_prefixes) for k in mapped.keys()
+        )
+        if ckpt_has_manifold and result.missing_keys:
+            missing_manifold = [
+                k for k in result.missing_keys if k.startswith(valid_prefixes)
+            ]
+            if missing_manifold:
+                raise RuntimeError(
+                    f"Checkpoint contains manifold keys but is missing "
+                    f"model-expected manifold keys. This likely means you are "
+                    f"loading an E1/E2 checkpoint with an E3/M3 config, which "
+                    f"would silently zero-initialize the missing modules. "
+                    f"Missing: {missing_manifold[:10]}"
+                )
+
+        print(
+            f"[initialize] Loaded checkpoint with "
+            f"{len(result.missing_keys)} missing manifold keys "
+            f"(zero-/default-initialized)."
+        )
 
     def get_sensor_config(self) :
         """Inherited, see superclass."""
@@ -418,10 +489,32 @@ class DriveJEPAAgent(AbstractAgent):
     def get_feature_builders(self):
         return [DriveJEPAFeatureBuilder(config=self._config)]
 
-    def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def forward(
+        self,
+        features: Dict[str, torch.Tensor],
+        hybrid_inference: bool = False,
+    ) -> Dict[str, torch.Tensor]:
         if self._cache_data:
-            raise RuntimeError("DriveJEPAAgent was initialized with cache_data=True and cannot run forward().")
-        return self._pad_model(features)
+            raise RuntimeError(
+                "DriveJEPAAgent was initialized with cache_data=True "
+                "and cannot run forward()."
+            )
+        # Honor the temporary instance flag set by compute_trajectory.
+        actual_hybrid = hybrid_inference or getattr(
+            self, "_hybrid_request", False
+        )
+        return self._pad_model(features, hybrid_inference=actual_hybrid)
+
+    def compute_trajectory(self, agent_input):
+        """Override to route through hybrid inference when enabled."""
+        if not self._config.posttraj_hybrid_infer_enabled:
+            return super().compute_trajectory(agent_input)
+        # Set flag so that forward() passes hybrid_inference=True to the model.
+        self._hybrid_request = True
+        try:
+            return super().compute_trajectory(agent_input)
+        finally:
+            self._hybrid_request = False
 
     def compute_score(self, targets, proposals, test=True):
         if self._config.b2d:
@@ -632,6 +725,8 @@ class DriveJEPAAgent(AbstractAgent):
         sampled_noc_failure_counts = []
         sampled_dac_failure_counts = []
         sampled_ttc_only_counts = []
+        sampled_nearest_proposals = []
+        sampled_is_local_hard = []
         for batch_index, token in enumerate(targets["token"]):
             score_path = anchor_score_cache_path(
                 Path(metric_paths[token]),
@@ -671,24 +766,92 @@ class DriveJEPAAgent(AbstractAgent):
             sampled_ttc_only_counts.append(
                 int(np.count_nonzero(sample.buckets == "ttc_only"))
             )
+            sampled_nearest_proposals.append(sample.nearest_proposals)
+            sampled_is_local_hard.append(sample.is_local_hard)
 
         scene_map = pred["future_scene_map"]
         anchors = torch.as_tensor(
             np.stack(sampled_trajectories),
             device=scene_map.device,
-            dtype=scene_map.dtype,
+            dtype=torch.float32 if self._config.posttraj_manifold_delta_enabled else scene_map.dtype,
         )
         anchor_targets = torch.as_tensor(
             np.stack(sampled_score_targets),
             device=scene_map.device,
             dtype=torch.float32,
         )
-        anchor_logits = self._pad_model.score_external_trajectories(
-            anchors, scene_map
+        nearest_proposals_tensor = torch.as_tensor(
+            np.stack(sampled_nearest_proposals),
+            device=scene_map.device,
+            dtype=torch.long,
         )
+        is_local_hard_tensor = torch.as_tensor(
+            np.stack(sampled_is_local_hard),
+            device=scene_map.device,
+            dtype=torch.bool,
+        )
+
+        # Score anchors via manifold path or legacy path.
+        manifold_enabled = self._config.posttraj_manifold_delta_enabled
+        cf_weight = float(getattr(self._config, "posttraj_cf_delta_align_weight", 0.0))
+        antisym_weight = float(getattr(self._config, "posttraj_cf_antisym_weight", 0.0))
+        compute_cf = manifold_enabled and (cf_weight > 0 or antisym_weight > 0)
+        compute_cf_reverse = manifold_enabled and antisym_weight > 0
+
+        if manifold_enabled:
+            anchor_score_out = self._pad_model.score_anchor_trajectories(
+                anchors,
+                nearest_proposals_tensor,
+                pred,
+                compute_cf=compute_cf,
+                compute_cf_reverse=compute_cf_reverse,
+            )
+            anchor_logits = anchor_score_out.logits
+        else:
+            anchor_logits = self._pad_model.score_external_trajectories(
+                anchors, scene_map
+            )
+            anchor_score_out = None
         anchor_final_loss = F.binary_cross_entropy_with_logits(
             anchor_logits[..., 5].float(), anchor_targets[..., 5]
         )
+
+        # Manifold cf / distill metrics.
+        cf_delta_loss = None
+        cf_antisym_loss = None
+        cf_safety_flip_rate = None
+        delta_z_norm_local_hard = None
+        delta_z_norm_balanced = None
+        if anchor_score_out is not None:
+            if cf_weight > 0 and anchor_score_out.cf_pred is not None:
+                from .posttraj_future.manifold_losses import cf_delta_alignment_loss
+                cf_out = cf_delta_alignment_loss(
+                    anchor_score_out.cf_pred,
+                    target_scores,
+                    anchor_targets,
+                    nearest_proposals_tensor,
+                    is_local_hard_tensor,
+                    safety_threshold=self._config.posttraj_safety_threshold,
+                    safety_flip_weight=self._config.posttraj_cf_delta_safety_flip_weight,
+                    cf_pred_reverse=(
+                        anchor_score_out.cf_pred_reverse
+                        if antisym_weight > 0 else None
+                    ),
+                )
+                cf_delta_loss = cf_out.loss
+                cf_antisym_loss = cf_out.antisym_loss
+                cf_safety_flip_rate = cf_out.flip_rate
+
+            # delta_z_norm by is_local_hard grouping.
+            d_norm = anchor_score_out.delta_norm  # [B,A]
+            if is_local_hard_tensor.any():
+                delta_z_norm_local_hard = d_norm[is_local_hard_tensor].mean()
+            else:
+                delta_z_norm_local_hard = d_norm.new_zeros(())
+            if (~is_local_hard_tensor).any():
+                delta_z_norm_balanced = d_norm[~is_local_hard_tensor].mean()
+            else:
+                delta_z_norm_balanced = d_norm.new_zeros(())
 
         def metric(values):
             array = np.asarray(values, dtype=np.float32)
@@ -710,6 +873,11 @@ class DriveJEPAAgent(AbstractAgent):
             noc_failure_count=metric(sampled_noc_failure_counts),
             dac_failure_count=metric(sampled_dac_failure_counts),
             ttc_only_count=metric(sampled_ttc_only_counts),
+            cf_delta_loss=cf_delta_loss,
+            cf_antisym_loss=cf_antisym_loss,
+            cf_safety_flip_rate=cf_safety_flip_rate,
+            delta_z_norm_local_hard=delta_z_norm_local_hard,
+            delta_z_norm_balanced=delta_z_norm_balanced,
         )
 
     def posttraj_stage2_loss(
@@ -897,6 +1065,96 @@ class DriveJEPAAgent(AbstractAgent):
             + safety_rank_weight * safety_rank_loss
             + safe_final_rank_weight * safe_final_rank_loss
         )
+
+        # Manifold losses in Stage 2.
+        bi_anchor_enabled = self._config.posttraj_bi_anchor_jepa_enabled
+        distill_weight = float(getattr(self._config, "posttraj_manifold_distill_weight", 0.0))
+
+        s2_bi_anchor_jepa_loss = zero
+        s2_bi_anchor_path_loss = zero
+        s2_bi_anchor_horizon_losses = []
+        s2_bi_anchor_radius1 = zero
+        s2_bi_anchor_radius2 = zero
+        s2_bi_anchor_synthetic_rate = zero
+        s2_bi_anchor_opposite_rate = zero
+        s2_distill_loss = zero
+        if bi_anchor_enabled:
+            if "future_camera_features" not in targets:
+                raise RuntimeError(
+                    "posttraj bi-anchor in Stage 2 requires "
+                    "cached future_camera_features"
+                )
+            requested_offsets = tuple(
+                int(v) for v in self._config.posttraj_future_frame_offsets
+            )
+            future_cameras = select_future_camera_features(targets, requested_offsets)
+            if bi_anchor_enabled:
+                from .posttraj_future.multihorizon import (
+                    encode_multihorizon_targets,
+                    bi_anchor_multihorizon_loss,
+                )
+                encoded_targets = encode_multihorizon_targets(
+                    self._pad_model, pred, future_cameras, requested_offsets
+                )
+                bi_out = bi_anchor_multihorizon_loss(
+                    self._pad_model,
+                    pred,
+                    targets["trajectory"].to(pred["future_scene_map"].device),
+                    encoded_targets,
+                    requested_offsets,
+                    r1=(self._config.posttraj_bi_anchor_r1_min, self._config.posttraj_bi_anchor_r1_max),
+                    r2=(self._config.posttraj_bi_anchor_r2_min, self._config.posttraj_bi_anchor_r2_max),
+                    normalize=self._config.posttraj_future_layernorm_target,
+                )
+                s2_bi_anchor_jepa_loss = bi_out.jepa_loss
+                s2_bi_anchor_path_loss = bi_out.path_loss
+                s2_bi_anchor_horizon_losses = bi_out.horizon_losses
+                s2_bi_anchor_radius1 = bi_out.radius[0]
+                s2_bi_anchor_radius2 = bi_out.radius[1]
+                s2_bi_anchor_synthetic_rate = bi_out.synthetic_rate
+                s2_bi_anchor_opposite_rate = bi_out.opposite_rate
+                loss = (
+                    loss
+                    + self._config.posttraj_bi_anchor_jepa_weight * s2_bi_anchor_jepa_loss
+                    + self._config.posttraj_bi_anchor_path_weight * s2_bi_anchor_path_loss
+                )
+
+        if distill_weight > 0 and "manifold_teacher_tokens" in pred:
+            from .posttraj_future.manifold_losses import manifold_distill_loss
+            state = pred.get("manifold_state")
+            if state is not None:
+                s2_distill_loss = manifold_distill_loss(
+                    pred["candidate_future_tokens"],
+                    pred["manifold_teacher_tokens"],
+                    state.rollout.kmedoids.is_medoid,
+                )
+                loss = loss + distill_weight * s2_distill_loss
+
+        # M2 tangent scorer distillation loss (teacher = legacy P_base scorer).
+        s2_tangent_distill_weight = float(getattr(self._config, "posttraj_tangent_scorer_distill_weight", 0.0))
+        s2_tangent_distill_loss = zero
+        if s2_tangent_distill_weight > 0 and "tangent_teacher_logits" in pred:
+            teacher_logits = pred["tangent_teacher_logits"].float()
+            student_logit = pred["pred_logit"].float()
+            s2_tangent_distill_loss = F.binary_cross_entropy_with_logits(
+                student_logit,
+                torch.sigmoid(teacher_logits).detach(),
+                reduction="mean",
+            )
+            loss = loss + s2_tangent_distill_weight * s2_tangent_distill_loss
+
+        # Manifold cf losses.
+        s2_cf_loss = zero
+        s2_cf_antisym_loss = zero
+        cf_weight = float(getattr(self._config, "posttraj_cf_delta_align_weight", 0.0))
+        antisym_weight = float(getattr(self._config, "posttraj_cf_antisym_weight", 0.0))
+        if anchor_output is not None:
+            if cf_weight > 0 and anchor_output.cf_delta_loss is not None:
+                s2_cf_loss = anchor_output.cf_delta_loss
+                loss = loss + cf_weight * s2_cf_loss
+            if antisym_weight > 0 and anchor_output.cf_antisym_loss is not None:
+                s2_cf_antisym_loss = anchor_output.cf_antisym_loss
+                loss = loss + antisym_weight * s2_cf_antisym_loss
         pdm_score = pred["pdm_score"].detach()
         selected = torch.argmax(pdm_score, dim=1)
         batch_index = torch.arange(
@@ -904,7 +1162,7 @@ class DriveJEPAAgent(AbstractAgent):
         )
         score = final_scores[batch_index, selected].mean()
         metric_zero = generated_final_loss.detach() * 0.0
-        return {
+        result = {
             "loss": loss,
             "trajectory_loss": metric_zero,
             "sub_score_loss": metric_zero,
@@ -1011,12 +1269,93 @@ class DriveJEPAAgent(AbstractAgent):
             "score": score,
             "best_score": best_scores.mean(),
         }
+        # Manifold-specific Stage-2 log keys (only when features enabled).
+        if bi_anchor_enabled:
+            result["bi_anchor_jepa_loss"] = s2_bi_anchor_jepa_loss
+            result["bi_anchor_path_loss"] = s2_bi_anchor_path_loss
+            for j, hl in enumerate(s2_bi_anchor_horizon_losses):
+                result[f"bi_anchor_jepa_loss_h{j + 1}"] = hl
+            result["bi_anchor_radius1"] = s2_bi_anchor_radius1
+            result["bi_anchor_radius2"] = s2_bi_anchor_radius2
+            result["bi_anchor_synthetic_rate"] = s2_bi_anchor_synthetic_rate
+            result["bi_anchor_opposite_rate"] = s2_bi_anchor_opposite_rate
+        if distill_weight > 0:
+            result["manifold_distill_loss"] = s2_distill_loss
+        if s2_tangent_distill_weight > 0:
+            result["tangent_scorer_distill_loss"] = s2_tangent_distill_loss
+        if anchor_output is not None:
+            if cf_weight > 0:
+                result["cf_delta_loss"] = s2_cf_loss
+            if antisym_weight > 0:
+                result["cf_antisym_loss"] = s2_cf_antisym_loss
+            if anchor_output.cf_safety_flip_rate is not None:
+                result["cf_safety_flip_rate"] = anchor_output.cf_safety_flip_rate
+            if anchor_output.delta_z_norm_local_hard is not None:
+                result["delta_z_norm_local_hard"] = anchor_output.delta_z_norm_local_hard
+            if anchor_output.delta_z_norm_balanced is not None:
+                result["delta_z_norm_balanced"] = anchor_output.delta_z_norm_balanced
+        # M1/M3 diagnostics shared with Stage 1 (§4).
+        result.update(self._manifold_diag_keys(pred, self._config, loss))
+        return result
+
+    # ------------------------------------------------------------------
+    # Shared M1/M3 diagnostic helper (§4: Stage 1 and Stage 2).
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _manifold_diag_keys(pred, config, loss_ref):
+        """Return dict of M1/M3 diagnostic log keys; empty dict when disabled."""
+        extra = {}
+        if not getattr(config, "posttraj_manifold_delta_enabled", False):
+            return extra
+        state = pred.get("manifold_state")
+        if state is None:
+            return extra
+        # M1 diagnostics.
+        delta_norm_prop = (
+            state.rollout.delta_prop.float()
+            .norm(dim=-1)
+            .mean(dim=-1)
+            .detach()
+            .mean()
+        )
+        K = state.rollout.kmedoids.medoid_idx.shape[1]
+        cluster_id = state.rollout.kmedoids.cluster_id  # [B,P]
+        B_dim, _ = cluster_id.shape
+        # Per-sample max cluster size, then mean over batch.
+        per_sample_max = []
+        for b in range(B_dim):
+            bc = torch.bincount(cluster_id[b], minlength=K)
+            per_sample_max.append(bc.float().max())
+        cluster_size_max = torch.stack(per_sample_max).mean()
+        extra["delta_z_norm_prop"] = delta_norm_prop
+        extra["manifold_cluster_size_max"] = cluster_size_max
+        # M3 diagnostic.
+        if getattr(config, "posttraj_tangent_diff_scorer_enabled", False):
+            tang = state.tangent
+            if tang is not None:
+                from .posttraj_future import gather_rows as _gr
+                base_g = _gr(tang.base_logits, state.rollout.kmedoids.cluster_id)
+                delta_l = pred["pred_logit"].float() - base_g.float()
+                non_med = ~state.rollout.kmedoids.is_medoid
+                if non_med.any():
+                    extra["tangent_delta_logit_abs"] = (
+                        delta_l[..., -1][non_med].abs().mean().detach()
+                    )
+        return extra
 
     def pad_loss(self, targets: Dict[str, torch.Tensor], pred: Dict[str, torch.Tensor], config  ):
 
         proposals = pred["proposals"]
         proposal_list = pred["proposal_list"]
         target_trajectory = targets["trajectory"]
+
+        # §3A red-line assertion: online compute_score must only receive 32 proposals.
+        if proposals.shape[1] != config.proposal_num:
+            raise RuntimeError(
+                f"proposal_num mismatch in pad_loss: got {proposals.shape[1]}, "
+                f"expected {config.proposal_num}. Anchors and hybrid pool must "
+                f"not enter compute_score."
+            )
 
         final_scores, best_scores, target_scores, gt_states, gt_valid, gt_ego_areas, scores_index = self.compute_score(
             targets, proposals, test=False)
@@ -1135,6 +1474,7 @@ class DriveJEPAAgent(AbstractAgent):
         future_loss = loss.new_zeros(())
         future_matched_distance = loss.new_zeros(())
         horizon_losses = []
+        encoded_targets_shared = None  # shared across future_loss and bi-anchor
         if config.posttraj_future_enabled:
             if "future_camera_features" not in targets:
                 raise RuntimeError(
@@ -1146,13 +1486,98 @@ class DriveJEPAAgent(AbstractAgent):
                 for value in config.posttraj_future_frame_offsets
             )
             future_cameras = select_future_camera_features(targets, requested_offsets)
-            from .posttraj_future.multihorizon import multihorizon_loss
-            future_loss, future_matched_index, matched_distance, horizon_losses = multihorizon_loss(
-                self._pad_model, pred, proposals, target_trajectory,
-                future_cameras, requested_offsets, config.posttraj_future_layernorm_target)
+
+            # Encode EMA targets once; reuse for future_loss and bi-anchor.
+            bi_anchor_enabled = getattr(config, "posttraj_bi_anchor_jepa_enabled", False)
+            if bi_anchor_enabled:
+                from .posttraj_future.multihorizon import (
+                    encode_multihorizon_targets,
+                    multihorizon_loss,
+                )
+                encoded_targets_shared = encode_multihorizon_targets(
+                    self._pad_model, pred, future_cameras, requested_offsets
+                )
+                future_loss, future_matched_index, matched_distance, horizon_losses = multihorizon_loss(
+                    self._pad_model, pred, proposals, target_trajectory,
+                    future_cameras, requested_offsets,
+                    config.posttraj_future_layernorm_target,
+                    encoded_targets=encoded_targets_shared,
+                )
+            else:
+                from .posttraj_future.multihorizon import multihorizon_loss
+                future_loss, future_matched_index, matched_distance, horizon_losses = multihorizon_loss(
+                    self._pad_model, pred, proposals, target_trajectory,
+                    future_cameras, requested_offsets,
+                    config.posttraj_future_layernorm_target,
+                )
             future_matched_distance = matched_distance.detach().mean()
             pred["future_matched_index"] = future_matched_index
             loss = loss + config.posttraj_future_loss_weight * future_loss
+
+        # Bi-anchor JEPA loss (M2-A, Stage 1 / joint).
+        bi_anchor_jepa_loss = loss.new_zeros(())
+        bi_anchor_path_loss = loss.new_zeros(())
+        bi_anchor_horizon_losses = []
+        bi_anchor_radius1 = loss.new_zeros(())
+        bi_anchor_radius2 = loss.new_zeros(())
+        bi_anchor_synthetic_rate = loss.new_zeros(())
+        bi_anchor_opposite_rate = loss.new_zeros(())
+        if getattr(config, "posttraj_bi_anchor_jepa_enabled", False):
+            if encoded_targets_shared is None:
+                raise RuntimeError(
+                    "bi-anchor JEPA requires posttraj_future_enabled and "
+                    "future_camera_features"
+                )
+            from .posttraj_future.multihorizon import bi_anchor_multihorizon_loss
+            bi_out = bi_anchor_multihorizon_loss(
+                self._pad_model,
+                pred,
+                target_trajectory.to(pred["future_scene_map"].device),
+                encoded_targets_shared,
+                requested_offsets,
+                r1=(config.posttraj_bi_anchor_r1_min, config.posttraj_bi_anchor_r1_max),
+                r2=(config.posttraj_bi_anchor_r2_min, config.posttraj_bi_anchor_r2_max),
+                normalize=config.posttraj_future_layernorm_target,
+            )
+            bi_anchor_jepa_loss = bi_out.jepa_loss
+            bi_anchor_path_loss = bi_out.path_loss
+            bi_anchor_horizon_losses = bi_out.horizon_losses
+            bi_anchor_radius1 = bi_out.radius[0]
+            bi_anchor_radius2 = bi_out.radius[1]
+            bi_anchor_synthetic_rate = bi_out.synthetic_rate
+            bi_anchor_opposite_rate = bi_out.opposite_rate
+            loss = (
+                loss
+                + config.posttraj_bi_anchor_jepa_weight * bi_anchor_jepa_loss
+                + config.posttraj_bi_anchor_path_weight * bi_anchor_path_loss
+            )
+
+        # Manifold distillation loss (M1).
+        distill_loss = loss.new_zeros(())
+        distill_weight = float(getattr(config, "posttraj_manifold_distill_weight", 0.0))
+        if distill_weight > 0 and "manifold_teacher_tokens" in pred:
+            from .posttraj_future.manifold_losses import manifold_distill_loss
+            state = pred.get("manifold_state")
+            if state is not None:
+                distill_loss = manifold_distill_loss(
+                    pred["candidate_future_tokens"],
+                    pred["manifold_teacher_tokens"],
+                    state.rollout.kmedoids.is_medoid,
+                )
+                loss = loss + distill_weight * distill_loss
+
+        # M2 tangent scorer distillation loss (teacher = legacy P_base scorer).
+        tangent_distill_weight = float(getattr(config, "posttraj_tangent_scorer_distill_weight", 0.0))
+        tangent_distill_loss = loss.new_zeros(())
+        if tangent_distill_weight > 0 and "tangent_teacher_logits" in pred:
+            teacher_logits = pred["tangent_teacher_logits"].float()
+            student_logit = pred["pred_logit"].float()
+            tangent_distill_loss = F.binary_cross_entropy_with_logits(
+                student_logit,
+                torch.sigmoid(teacher_logits).detach(),
+                reduction="mean",
+            )
+            loss = loss + tangent_distill_weight * tangent_distill_loss
 
         anchor_final_loss = loss.new_zeros(())
         anchor_distance = loss.new_zeros(())
@@ -1173,6 +1598,12 @@ class DriveJEPAAgent(AbstractAgent):
         joint_anchor_weight = loss.new_tensor(
             self._posttraj_joint_anchor_weight
         )
+        # Manifold cf / delta-norm log keys.
+        pad_cf_loss = loss.new_zeros(())
+        pad_cf_antisym_loss = loss.new_zeros(())
+        pad_cf_flip_rate = loss.new_zeros(())
+        pad_dz_local = loss.new_zeros(())
+        pad_dz_balanced = loss.new_zeros(())
         if config.posttraj_joint_enabled and self._posttraj_joint_anchor_weight > 0:
             anchor_output = self.posttraj_anchor_loss(
                 targets, pred, target_scores
@@ -1189,6 +1620,22 @@ class DriveJEPAAgent(AbstractAgent):
             anchor_dac_failure_count = anchor_output.dac_failure_count
             anchor_ttc_only_count = anchor_output.ttc_only_count
             anchor_final_bce = anchor_final_loss
+
+            # Manifold cf losses.
+            cf_weight = float(getattr(config, "posttraj_cf_delta_align_weight", 0.0))
+            antisym_weight = float(getattr(config, "posttraj_cf_antisym_weight", 0.0))
+            if cf_weight > 0 and anchor_output.cf_delta_loss is not None:
+                pad_cf_loss = anchor_output.cf_delta_loss
+                loss = loss + cf_weight * pad_cf_loss
+            if antisym_weight > 0 and anchor_output.cf_antisym_loss is not None:
+                pad_cf_antisym_loss = anchor_output.cf_antisym_loss
+                loss = loss + antisym_weight * pad_cf_antisym_loss
+            if anchor_output.cf_safety_flip_rate is not None:
+                pad_cf_flip_rate = anchor_output.cf_safety_flip_rate
+            if anchor_output.delta_z_norm_local_hard is not None:
+                pad_dz_local = anchor_output.delta_z_norm_local_hard
+            if anchor_output.delta_z_norm_balanced is not None:
+                pad_dz_balanced = anchor_output.delta_z_norm_balanced
             if config.posttraj_safety_hard_enabled:
                 anchor_safety = safety_hard_loss(
                     anchor_output.logits,
@@ -1305,6 +1752,31 @@ class DriveJEPAAgent(AbstractAgent):
             ),
         }
 
+        # Manifold-specific log keys (only when features enabled).
+        loss_dict.update(self._manifold_diag_keys(pred, config, loss))
+        if getattr(config, "posttraj_bi_anchor_jepa_enabled", False):
+            loss_dict["bi_anchor_jepa_loss"] = bi_anchor_jepa_loss
+            loss_dict["bi_anchor_path_loss"] = bi_anchor_path_loss
+            for j, hl in enumerate(bi_anchor_horizon_losses):
+                loss_dict[f"bi_anchor_jepa_loss_h{j + 1}"] = hl
+            loss_dict["bi_anchor_radius1"] = bi_anchor_radius1
+            loss_dict["bi_anchor_radius2"] = bi_anchor_radius2
+            loss_dict["bi_anchor_synthetic_rate"] = bi_anchor_synthetic_rate
+            loss_dict["bi_anchor_opposite_rate"] = bi_anchor_opposite_rate
+        if distill_weight > 0:
+            loss_dict["manifold_distill_loss"] = distill_loss
+        if tangent_distill_weight > 0:
+            loss_dict["tangent_scorer_distill_loss"] = tangent_distill_loss
+        cf_weight_p = float(getattr(config, "posttraj_cf_delta_align_weight", 0.0))
+        antisym_weight_p = float(getattr(config, "posttraj_cf_antisym_weight", 0.0))
+        if cf_weight_p > 0:
+            loss_dict["cf_delta_loss"] = pad_cf_loss
+            loss_dict["cf_safety_flip_rate"] = pad_cf_flip_rate
+            loss_dict["delta_z_norm_local_hard"] = pad_dz_local
+            loss_dict["delta_z_norm_balanced"] = pad_dz_balanced
+        if antisym_weight_p > 0:
+            loss_dict["cf_antisym_loss"] = pad_cf_antisym_loss
+
         if config.b2d and config.b2d_expert_selection:
             from .score_module.b2d_expert_objective import matching_classification_loss
             matching_ce = matching_classification_loss(pred['pred_logit'][..., -1], final_scores)
@@ -1323,15 +1795,55 @@ class DriveJEPAAgent(AbstractAgent):
         return self.pad_loss(targets, pred, self._config)
 
     def get_optimizers(self):
+        # Collect manifold parameter ids for splitting.
+        manifold_params = []
+        manifold_param_ids = set()
+        for name, param in self._pad_model.named_parameters():
+            if any(name.startswith(px) for px in MANIFOLD_PARAM_PREFIXES):
+                manifold_params.append(param)
+                manifold_param_ids.add(id(param))
+
+        lr_scale = float(getattr(self._config, "posttraj_manifold_lr_scale", 1.0))
         if self._config.freeze_encoder or self._config.use_lora:
-            return torch.optim.Adam([
-                {'params': [p for p in self._pad_model.parameters() if p.requires_grad], 'lr': self._lr},
-            ], lr=self._lr)
-        # E2E: backbone with encoder_lr_scale, rest with full lr
-        return torch.optim.Adam([
-            {'params': self._pad_model._backbone.parameters(), 'lr': self._config.encoder_lr_scale * self._lr},
-            {'params': [p for n, p in self._pad_model.named_parameters() if 'backbone' not in n], 'lr': self._lr},
-        ], lr=self._lr)
+            non_manifold_trainable = [
+                p for p in self._pad_model.parameters()
+                if p.requires_grad and id(p) not in manifold_param_ids
+            ]
+            groups = [
+                {'params': non_manifold_trainable, 'lr': self._lr},
+            ]
+            if manifold_params:
+                groups.append({
+                    'params': manifold_params,
+                    'lr': self._lr * lr_scale,
+                    'lr_scale': lr_scale,
+                })
+            return torch.optim.Adam(groups, lr=self._lr)
+
+        # E2E: backbone with encoder_lr_scale, rest with full lr.
+        backbone_params = list(self._pad_model._backbone.parameters())
+        backbone_ids = {id(p) for p in backbone_params}
+        non_backbone_non_manifold = [
+            p for n, p in self._pad_model.named_parameters()
+            if 'backbone' not in n and id(p) not in manifold_param_ids
+        ]
+        groups = [
+            {
+                'params': backbone_params,
+                'lr': self._config.encoder_lr_scale * self._lr,
+            },
+            {
+                'params': non_backbone_non_manifold,
+                'lr': self._lr,
+            },
+        ]
+        if manifold_params:
+            groups.append({
+                'params': manifold_params,
+                'lr': self._lr * lr_scale,
+                'lr_scale': lr_scale,
+            })
+        return torch.optim.Adam(groups, lr=self._lr)
 
     def update_future_target_ema(self) -> None:
         if not self._cache_data:

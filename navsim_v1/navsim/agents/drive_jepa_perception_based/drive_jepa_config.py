@@ -142,6 +142,46 @@ class DriveJEPAConfig:
     posttraj_joint_safety_rank_weight_schedule: Tuple[float, ...] = ()
     posttraj_joint_safe_final_rank_weight_schedule: Tuple[float, ...] = ()
 
+    # Manifold Delta M1/M2/M3 architecture (Idea 3).
+    # M1: K-Medoids manifold with tangent-space delta networks.
+    # M2-A: Bi-anchor JEPA losses. M2-B: Counterfactual delta alignment.
+    # M3: Tangent-space scorer with delta logits.
+    posttraj_manifold_delta_enabled: bool = False
+    posttraj_manifold_num_medoids: int = 8
+    posttraj_manifold_delta_layers: int = 1
+    posttraj_manifold_lowrank_dim: int = 8
+    posttraj_manifold_kmedoids_iters: int = 3
+    posttraj_manifold_lr_scale: float = 1.0
+    posttraj_manifold_distill_weight: float = 0.0
+    posttraj_bi_anchor_jepa_enabled: bool = False
+    posttraj_bi_anchor_jepa_weight: float = 0.1
+    posttraj_bi_anchor_path_weight: float = 0.05
+    posttraj_bi_anchor_r1_min: float = 0.2
+    posttraj_bi_anchor_r1_max: float = 1.0
+    posttraj_bi_anchor_r2_min: float = 1.0
+    posttraj_bi_anchor_r2_max: float = 2.5
+    posttraj_cf_delta_align_weight: float = 0.0
+    posttraj_cf_delta_safety_flip_weight: float = 3.0
+    posttraj_cf_antisym_weight: float = 0.0
+    posttraj_tangent_diff_scorer_enabled: bool = False
+    posttraj_intra_sa_layers: int = 1
+    posttraj_hybrid_infer_enabled: bool = False
+    posttraj_hybrid_infer_num_anchors: int = 224
+    posttraj_hybrid_infer_num_global: int = 96
+    posttraj_hybrid_infer_chunk_size: int = 256
+    posttraj_tangent_refine_mode: str = "none"
+    posttraj_tangent_refine_topk: int = 4
+    posttraj_tangent_refine_steps: int = 2
+    posttraj_tangent_refine_lr: float = 0.08
+    posttraj_tangent_refine_max_shift_m: float = 0.6
+    posttraj_tangent_refine_max_yaw_rad: float = 0.15
+    posttraj_tangent_refine_tr_weight: float = 0.5
+    posttraj_tangent_refine_jerk_weight: float = 0.2
+    posttraj_tangent_refine_safety_weight: float = 2.0
+    posttraj_tangent_refine_safety_tol: float = 0.01
+    posttraj_tangent_refine_min_gain: float = 0.0
+    posttraj_tangent_scorer_distill_weight: float = 0.0
+
     # loss weights
     trajectory_weight: float = 1
     inter_weight: float =  0
@@ -248,3 +288,168 @@ class DriveJEPAConfig:
     def bev_radius(self) -> float:
         values = [self.lidar_min_x, self.lidar_max_x, self.lidar_min_y, self.lidar_max_y]
         return max([abs(value) for value in values])
+
+
+def validate_manifold_config(config) -> None:
+    """Validate manifold delta configuration per DESIGN_manifold_delta.md §1.
+
+    Raises ValueError if any constraint is violated.
+    """
+    # Trigger set: any manifold feature enabled
+    trigger_set = (
+        getattr(config, 'posttraj_manifold_delta_enabled', False) or
+        getattr(config, 'posttraj_tangent_diff_scorer_enabled', False) or
+        getattr(config, 'posttraj_hybrid_infer_enabled', False) or
+        getattr(config, 'posttraj_bi_anchor_jepa_enabled', False) or
+        getattr(config, 'posttraj_cf_delta_align_weight', 0.0) > 0 or
+        getattr(config, 'posttraj_cf_antisym_weight', 0.0) > 0 or
+        getattr(config, 'posttraj_manifold_distill_weight', 0.0) > 0 or
+        getattr(config, 'posttraj_tangent_refine_mode', 'none') != 'none'
+    )
+
+    # Rule 1: If any trigger enabled, require posttraj_future_enabled=True and b2d=False
+    if trigger_set:
+        if not getattr(config, 'posttraj_future_enabled', False):
+            raise ValueError('Any manifold feature requires posttraj_future_enabled=True')
+        if getattr(config, 'b2d', False):
+            raise ValueError('Manifold features incompatible with b2d=True')
+
+        # Rule 3: Value ranges (gated on trigger_set)
+        num_medoids = getattr(config, 'posttraj_manifold_num_medoids', 8)
+        proposal_num = getattr(config, 'proposal_num', 32)
+        if not (1 <= num_medoids <= proposal_num):
+            raise ValueError(f'1 <= posttraj_manifold_num_medoids ({num_medoids}) <= proposal_num ({proposal_num})')
+
+        delta_layers = getattr(config, 'posttraj_manifold_delta_layers', 1)
+        if delta_layers < 0:
+            raise ValueError(f'posttraj_manifold_delta_layers >= 0, got {delta_layers}')
+
+        lowrank_dim = getattr(config, 'posttraj_manifold_lowrank_dim', 8)
+        if lowrank_dim < 1:
+            raise ValueError(f'posttraj_manifold_lowrank_dim >= 1, got {lowrank_dim}')
+
+        kmedoids_iters = getattr(config, 'posttraj_manifold_kmedoids_iters', 3)
+        if kmedoids_iters < 0:
+            raise ValueError(f'posttraj_manifold_kmedoids_iters >= 0, got {kmedoids_iters}')
+
+        lr_scale = getattr(config, 'posttraj_manifold_lr_scale', 1.0)
+        if lr_scale <= 0:
+            raise ValueError(f'posttraj_manifold_lr_scale > 0, got {lr_scale}')
+
+        intra_sa_layers = getattr(config, 'posttraj_intra_sa_layers', 1)
+        if intra_sa_layers < 1:
+            raise ValueError(f'posttraj_intra_sa_layers >= 1, got {intra_sa_layers}')
+
+        r1_min = getattr(config, 'posttraj_bi_anchor_r1_min', 0.2)
+        r1_max = getattr(config, 'posttraj_bi_anchor_r1_max', 1.0)
+        r2_min = getattr(config, 'posttraj_bi_anchor_r2_min', 1.0)
+        r2_max = getattr(config, 'posttraj_bi_anchor_r2_max', 2.5)
+        if not (0 <= r1_min < r1_max <= r2_min < r2_max):
+            raise ValueError(
+                f'0 <= r1_min ({r1_min}) < r1_max ({r1_max}) <= r2_min ({r2_min}) < r2_max ({r2_max})')
+
+        safety_flip_weight = getattr(config, 'posttraj_cf_delta_safety_flip_weight', 3.0)
+        if safety_flip_weight < 1:
+            raise ValueError(f'posttraj_cf_delta_safety_flip_weight >= 1, got {safety_flip_weight}')
+
+        # Rule 4: Hybrid inference and refine modes (gated on trigger_set)
+        num_anchors = getattr(config, 'posttraj_hybrid_infer_num_anchors', 224)
+        num_global = getattr(config, 'posttraj_hybrid_infer_num_global', 96)
+        chunk_size = getattr(config, 'posttraj_hybrid_infer_chunk_size', 256)
+
+        if num_anchors < 1:
+            raise ValueError(f'posttraj_hybrid_infer_num_anchors >= 1, got {num_anchors}')
+        if not (0 <= num_global <= num_anchors):
+            raise ValueError(f'0 <= posttraj_hybrid_infer_num_global ({num_global}) <= num_anchors ({num_anchors})')
+        if chunk_size < 1:
+            raise ValueError(f'posttraj_hybrid_infer_chunk_size >= 1, got {chunk_size}')
+
+        # Refine constraints
+        refine_mode = getattr(config, 'posttraj_tangent_refine_mode', 'none')
+        if refine_mode not in ('none', 'grad', 'fanout'):
+            raise ValueError(f'posttraj_tangent_refine_mode must be in {{none, grad, fanout}}, got {refine_mode}')
+
+        if refine_mode != 'none':
+            if not getattr(config, 'posttraj_hybrid_infer_enabled', False):
+                raise ValueError('posttraj_tangent_refine_mode != "none" requires hybrid_infer_enabled=True')
+            if not getattr(config, 'posttraj_manifold_delta_enabled', False):
+                raise ValueError('posttraj_tangent_refine_mode != "none" requires manifold_delta_enabled=True')
+
+            topk = getattr(config, 'posttraj_tangent_refine_topk', 4)
+            steps = getattr(config, 'posttraj_tangent_refine_steps', 2)
+            refine_lr = getattr(config, 'posttraj_tangent_refine_lr', 0.08)
+            max_shift = getattr(config, 'posttraj_tangent_refine_max_shift_m', 0.6)
+            max_yaw = getattr(config, 'posttraj_tangent_refine_max_yaw_rad', 0.15)
+            tr_weight = getattr(config, 'posttraj_tangent_refine_tr_weight', 0.5)
+            jerk_weight = getattr(config, 'posttraj_tangent_refine_jerk_weight', 0.2)
+            safety_weight = getattr(config, 'posttraj_tangent_refine_safety_weight', 2.0)
+
+            if topk < 1:
+                raise ValueError(f'posttraj_tangent_refine_topk >= 1, got {topk}')
+            if steps < 1:
+                raise ValueError(f'posttraj_tangent_refine_steps >= 1, got {steps}')
+            if refine_lr <= 0:
+                raise ValueError(f'posttraj_tangent_refine_lr > 0, got {refine_lr}')
+            if max_shift <= 0:
+                raise ValueError(f'posttraj_tangent_refine_max_shift_m > 0, got {max_shift}')
+            if max_yaw <= 0:
+                raise ValueError(f'posttraj_tangent_refine_max_yaw_rad > 0, got {max_yaw}')
+            if tr_weight < 0:
+                raise ValueError(f'posttraj_tangent_refine_tr_weight >= 0, got {tr_weight}')
+            if jerk_weight < 0:
+                raise ValueError(f'posttraj_tangent_refine_jerk_weight >= 0, got {jerk_weight}')
+            if safety_weight < 0:
+                raise ValueError(f'posttraj_tangent_refine_safety_weight >= 0, got {safety_weight}')
+
+    # Rule 2: tangent_diff_scorer, bi_anchor, cf_*>0, distill>0 require manifold_delta_enabled
+    # and bi_anchor, cf_*>0, distill>0 also require delta_layers>=1
+    manifold_enabled = getattr(config, 'posttraj_manifold_delta_enabled', False)
+
+    if getattr(config, 'posttraj_tangent_diff_scorer_enabled', False):
+        if not manifold_enabled:
+            raise ValueError('tangent_diff_scorer requires posttraj_manifold_delta_enabled=True')
+
+    cf_align = getattr(config, 'posttraj_cf_delta_align_weight', 0.0) > 0
+    cf_antisym = getattr(config, 'posttraj_cf_antisym_weight', 0.0) > 0
+    distill = getattr(config, 'posttraj_manifold_distill_weight', 0.0) > 0
+    bi_anchor = getattr(config, 'posttraj_bi_anchor_jepa_enabled', False)
+
+    if cf_align or cf_antisym or distill or bi_anchor:
+        if not manifold_enabled:
+            raise ValueError('cf_delta_align/cf_antisym/manifold_distill/bi_anchor require manifold_delta_enabled=True')
+        delta_layers = getattr(config, 'posttraj_manifold_delta_layers', 1)
+        if delta_layers < 1:
+            raise ValueError('cf_delta_align/cf_antisym/manifold_distill/bi_anchor require delta_layers>=1')
+
+    # Rule 5: full_candidate_latent with offsets != (1,) only allowed when manifold enabled
+    full_candidate_latent = getattr(config, 'posttraj_full_candidate_latent', False)
+    # Hydra passes ListConfig/list values; normalize exactly like DriveJEPAModel.
+    offsets = tuple(int(value) for value in getattr(config, 'posttraj_future_frame_offsets', (1,)))
+    if full_candidate_latent and offsets != (1,):
+        if not getattr(config, 'posttraj_manifold_delta_enabled', False):
+            raise ValueError('full_candidate_latent with offsets != (1,) requires manifold_delta_enabled=True')
+
+    # Standalone safety_tol validation (always enforced).
+    safety_tol = getattr(config, 'posttraj_tangent_refine_safety_tol', 0.01)
+    if safety_tol < 0:
+        raise ValueError(f'posttraj_tangent_refine_safety_tol >= 0, got {safety_tol}')
+
+    # New field validations.
+    min_gain = getattr(config, 'posttraj_tangent_refine_min_gain', 0.0)
+    if min_gain < 0:
+        raise ValueError(f'posttraj_tangent_refine_min_gain >= 0, got {min_gain}')
+
+    distill_weight_t = getattr(config, 'posttraj_tangent_scorer_distill_weight', 0.0)
+    if distill_weight_t < 0:
+        raise ValueError(f'posttraj_tangent_scorer_distill_weight >= 0, got {distill_weight_t}')
+    if distill_weight_t > 0:
+        if not getattr(config, 'posttraj_tangent_diff_scorer_enabled', False):
+            raise ValueError(
+                'posttraj_tangent_scorer_distill_weight > 0 requires '
+                'posttraj_tangent_diff_scorer_enabled=True'
+            )
+        if getattr(config, 'posttraj_full_candidate_latent', False):
+            raise ValueError(
+                'posttraj_tangent_scorer_distill_weight > 0 is incompatible with '
+                'posttraj_full_candidate_latent=True'
+            )
