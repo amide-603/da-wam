@@ -2034,3 +2034,507 @@ def test_m4_stage2_bi_anchor_diag_keys():
         assert key in result, (
             f"Stage 2 bi-anchor: missing diagnostic key '{key}'"
         )
+
+
+# ── Iter2 (exp/iter2-anchor-ext-pose): manifold anchor pose-token source ───────
+
+_PRE_ITER2_COMMIT = "296c545"  # pre-switch anchor scoring path (Iter1 was reverted; model file unchanged)
+_ITER2_EXT_PREFIXES = (
+    "scorer.trajectory_embed.",
+    "scorer.external_scene_proj.",
+    "scorer.external_temporal_pos",
+)
+# P_base world model + generator: must never receive the anchor-loss gradient.
+_ITER2_NO_ANCHOR_GRAD = (
+    "_backbone.", "_trajectory_head.", "init_feature", "hist_encoding",
+    "_future_predictor.scene_norm.", "_future_predictor.scene_pos",
+    "_future_predictor.native_query_norm.", "_future_predictor.trajectory_embed.",
+    "_future_predictor.query_fuse.", "_future_predictor.temporal_pos",
+    "_future_predictor.candidate_decoder.", "_future_predictor.candidate_norm.",
+)
+
+
+class _Iter2SceneStub(nn.Module):
+    """Parameter-free backbone stub with a fixed non-zero scene map (the module-level
+    stub returns zeros, which would zero every ``external_scene_proj.weight`` grad)."""
+
+    def __init__(self, dim: int, seed: int = 1234):
+        super().__init__()
+        self._dim, self._seed = dim, seed
+
+    def forward(self, x, img_metas=None):
+        g = torch.Generator().manual_seed(self._seed)
+        feat = torch.randn(1, 512, x.shape[0], self._dim, generator=g)
+        return (feat.to(device=x.device, dtype=x.dtype),)
+
+
+def _iter2_prepare(m: DriveJEPAModel, seed: int = 0) -> DriveJEPAModel:
+    """Non-zero scene map and non-zero P_delta output (so Δ_ext != 0)."""
+    m._backbone = _Iter2SceneStub(_D)
+    zero_proj = m._future_predictor.delta_zero_proj
+    g = torch.Generator().manual_seed(100 + seed)
+    with torch.no_grad():
+        zero_proj.weight.copy_(0.05 * torch.randn(zero_proj.weight.shape, generator=g))
+        zero_proj.bias.copy_(0.05 * torch.randn(zero_proj.bias.shape, generator=g))
+    return m
+
+
+def _iter2_model(seed: int = 0, **kw) -> DriveJEPAModel:
+    kw.setdefault("posttraj_manifold_delta_enabled", True)
+    return _iter2_prepare(_model(seed=seed, **kw), seed)
+
+
+def _iter2_anchors(state, count: int = 6, seed: int = 11):
+    """Anchors scattered around a few online proposals, plus their true nearest index."""
+    proposals = state.proposals.detach().float()
+    rows = torch.arange(count) * 5 % proposals.shape[1]
+    g = torch.Generator().manual_seed(seed)
+    anchors = proposals[:, rows] + 0.4 * torch.randn(
+        proposals.shape[0], count, _T, 3, generator=g
+    )
+    nearest = pairwise_trajectory_distance(anchors, proposals).argmin(dim=-1)
+    return anchors, nearest
+
+
+def _iter2_assert_same(a, b, path: str = "out") -> None:
+    """Recursive bit-exact comparison of model outputs (tensors / tuples / dicts)."""
+    if torch.is_tensor(a):
+        assert torch.is_tensor(b) and a.shape == b.shape and a.dtype == b.dtype, path
+        assert torch.equal(a, b), (
+            f"{path}: max diff {float((a.float() - b.float()).abs().max()):.3e}"
+        )
+    elif isinstance(a, dict):
+        assert isinstance(b, dict) and set(a) == set(b), (
+            f"{path}: key mismatch {sorted(set(a) ^ set(b))}"
+        )
+        for key in a:
+            _iter2_assert_same(a[key], b[key], f"{path}[{key!r}]")
+    elif isinstance(a, (list, tuple)):
+        assert type(a) is type(b) and len(a) == len(b), path
+        for i, (x, y) in enumerate(zip(a, b)):
+            _iter2_assert_same(x, y, f"{path}[{i}]")
+    else:
+        assert a == b, f"{path}: {a!r} != {b!r}"
+
+
+def _pre_iter2_model_class():
+    """``DriveJEPAModel`` exactly as of the pre-Iter2 commit, executed inside this package
+    so it shares every other (unchanged) module, including the patched ImgEncoder."""
+    import types
+
+    rel = "navsim_v1/navsim/agents/drive_jepa_perception_based/drive_jepa_model.py"
+    try:
+        source = subprocess.run(
+            ["git", "-C", str(_REPO), "show", f"{_PRE_ITER2_COMMIT}:{rel}"],
+            capture_output=True, check=True, text=True,
+        ).stdout
+    except subprocess.CalledProcessError as e:
+        pytest.fail(f"git show {_PRE_ITER2_COMMIT} failed: {e.stderr}")
+    package = "navsim.agents.drive_jepa_perception_based"
+    module = types.ModuleType(f"{package}._pre_iter2_drive_jepa_model")
+    module.__package__ = package
+    exec(compile(source, f"{_PRE_ITER2_COMMIT}:{rel}", "exec"), module.__dict__)
+    return module.DriveJEPAModel
+
+
+def test_iter2_default_nearest_bit_exact_vs_pre_iter2():
+    """Iter2 (i): with the default pose source ('nearest') the model is bit-exact with
+    the pre-Iter2 code: training anchors (logits, Δ_ext, cf and reverse-cf heads) and the
+    chunked hybrid forward; the switch adds no state_dict key (strict cross-load)."""
+    cfg = _cfg(
+        posttraj_manifold_delta_enabled=True,
+        posttraj_hybrid_infer_enabled=True,
+        posttraj_hybrid_infer_num_anchors=12,
+        posttraj_hybrid_infer_num_global=4,
+        posttraj_hybrid_infer_chunk_size=5,
+    )
+    assert cfg.posttraj_manifold_anchor_pose_source == "nearest"
+    torch.manual_seed(0)
+    new = _iter2_prepare(DriveJEPAModel(cfg))
+    old = _pre_iter2_model_class()(cfg)
+    old.load_state_dict(new.state_dict())  # strict: identical key sets
+    old._backbone = _Iter2SceneStub(_D)
+
+    new.train()
+    old.train()
+    pred_new, pred_old = new(_features()), old(_features())
+    _iter2_assert_same(pred_new, pred_old, "train")
+    anchors, nearest = _iter2_anchors(pred_new["manifold_state"])
+    score_new = new.score_anchor_trajectories(
+        anchors, nearest, pred_new, compute_cf=True, compute_cf_reverse=True
+    )
+    score_old = old.score_anchor_trajectories(
+        anchors, nearest, pred_old, compute_cf=True, compute_cf_reverse=True
+    )
+    assert float(score_new.delta_norm.sum()) > 0, "Δ_ext must be non-trivial here"
+    _iter2_assert_same(tuple(score_new), tuple(score_old), "anchors")
+
+    new.eval()
+    old.eval()
+    with torch.no_grad():
+        hybrid_new = new(_features(), hybrid_inference=True)
+        hybrid_old = old(_features(), hybrid_inference=True)
+    assert hybrid_new["proposals"].shape == (_B, _P + 12, _T, 3)
+    _iter2_assert_same(hybrid_new, hybrid_old, "hybrid")
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["compact", "full"])
+def test_iter2_external_anchor_logits_formula_and_q_invariance(full):
+    """Iter2 (ii): 'external' scores anchors as score_anchors_legacy(a,
+    scorer.external_pose_tokens(a, sg(scene)), sg(scene), z_ext, F_ext); the logits do
+    not depend on the online proposals' native q, and z_ext does not depend on the
+    switch (the 'nearest' logits on the same weights do depend on q)."""
+    m = _iter2_model(
+        seed=3,
+        posttraj_full_candidate_latent=full,
+        posttraj_hybrid_infer_chunk_size=4,
+        posttraj_manifold_anchor_pose_source="external",
+    ).train()
+    FH, scorer = m._future_predictor, m.scorer
+    with torch.no_grad():
+        state = m(_features())["manifold_state"]
+        anchors, nearest = _iter2_anchors(state)
+        logits, arol = m._score_anchor_logits(anchors, nearest, state)
+        scene = state.scene_map.detach()
+        full_ext = None
+        if full:
+            full_ext = FH.compose_full_latents(
+                state.rollout.full_base.detach(),
+                arol.cluster_id,
+                arol.dz_base,
+                FH.scene_tokens(scene).detach(),
+            )
+        expected = scorer.score_anchors_legacy(
+            anchors, scorer.external_pose_tokens(anchors, scene), scene,
+            arol.z_ext, full_ext,
+        )
+        assert logits.shape == (_B, anchors.shape[1], 6)
+        assert torch.equal(logits, expected)
+        assert float(arol.delta_ext.abs().sum()) > 0
+
+        g = torch.Generator().manual_seed(5)
+        state_q = state._replace(
+            pose_tokens=state.pose_tokens
+            + 3.0 * torch.randn(state.pose_tokens.shape, generator=g)
+        )
+        logits_q, arol_q = m._score_anchor_logits(anchors, nearest, state_q)
+        assert torch.equal(logits_q, logits), "'external' must ignore the proposals' q"
+        assert torch.equal(arol_q.z_ext, arol.z_ext)
+
+        # Same weights, 'nearest': identical z_ext, but q-borrowing logits.
+        m._config.posttraj_manifold_anchor_pose_source = "nearest"
+        logits_n, arol_n = m._score_anchor_logits(anchors, nearest, state)
+        logits_nq, _ = m._score_anchor_logits(anchors, nearest, state_q)
+        assert torch.equal(arol_n.z_ext, arol.z_ext)
+        assert not torch.allclose(logits_nq, logits_n)
+        assert not torch.allclose(logits_n, logits)
+
+        # Eval path (6 anchors in chunks of 4) agrees with the training path.
+        m._config.posttraj_manifold_anchor_pose_source = "external"
+        m.eval()
+        logits_eval, no_rollout = m._score_anchor_logits(anchors, nearest, state)
+    assert no_rollout is None
+    assert torch.allclose(logits_eval, logits, atol=1e-5, rtol=1e-5)
+
+
+def test_iter2_validate_anchor_pose_source():
+    """Iter2 (iii): the value must be 'nearest' or 'external'; 'external' requires the
+    manifold, the legacy scorer (tangent anchor scoring reads no pose tokens) and no
+    refinement (the refine score function must reproduce native-q online scores)."""
+    validate_manifold_config(_cfg())
+    validate_manifold_config(_cfg(posttraj_manifold_delta_enabled=True))
+    validate_manifold_config(_cfg(
+        posttraj_manifold_delta_enabled=True,
+        posttraj_manifold_anchor_pose_source="external",
+    ))
+    validate_manifold_config(_cfg(
+        posttraj_manifold_delta_enabled=True,
+        posttraj_manifold_delta_layers=0,
+        posttraj_hybrid_infer_enabled=True,
+        posttraj_manifold_anchor_pose_source="external",
+    ))
+    for bad in ("Nearest", "EXTERNAL", "external_pose", "", "q"):
+        for manifold in (False, True):
+            with pytest.raises(
+                ValueError, match="posttraj_manifold_anchor_pose_source must be in"
+            ):
+                validate_manifold_config(_cfg(
+                    posttraj_manifold_delta_enabled=manifold,
+                    posttraj_manifold_anchor_pose_source=bad,
+                ))
+    with pytest.raises(ValueError, match="'external' requires posttraj_manifold_delta_enabled"):
+        validate_manifold_config(_cfg(posttraj_manifold_anchor_pose_source="external"))
+    with pytest.raises(ValueError, match="'external' requires posttraj_manifold_delta_enabled"):
+        validate_manifold_config(_cfg(  # E0 hybrid baseline (manifold off)
+            posttraj_hybrid_infer_enabled=True,
+            posttraj_manifold_anchor_pose_source="external",
+        ))
+    with pytest.raises(ValueError, match="incompatible with posttraj_tangent_diff_scorer_enabled"):
+        validate_manifold_config(_cfg(
+            posttraj_manifold_delta_enabled=True,
+            posttraj_tangent_diff_scorer_enabled=True,
+            posttraj_manifold_anchor_pose_source="external",
+        ))
+    for mode in ("grad", "fanout"):
+        with pytest.raises(ValueError, match="incompatible with posttraj_tangent_refine_mode"):
+            validate_manifold_config(_cfg(
+                posttraj_manifold_delta_enabled=True,
+                posttraj_hybrid_infer_enabled=True,
+                posttraj_tangent_refine_mode=mode,
+                posttraj_manifold_anchor_pose_source="external",
+            ))
+    # DriveJEPAModel validates first thing in __init__.
+    with pytest.raises(ValueError, match="incompatible with posttraj_tangent_diff_scorer_enabled"):
+        _model(
+            posttraj_manifold_delta_enabled=True,
+            posttraj_tangent_diff_scorer_enabled=True,
+            posttraj_manifold_anchor_pose_source="external",
+        )
+
+
+def test_iter2_stage2_external_path_params_train_on_anchor_loss():
+    """Iter2 (iv): Stage-2 anchors through the agent.  The pose adapter
+    (scorer.trajectory_embed / external_scene_proj / external_temporal_pos) is trainable
+    and sits in the base lr group (no lr_scale) for both sources, and the param groups
+    are identical; with 'external' the adapter receives the anchor-loss gradient, with
+    'nearest' the two external_* params stay unused.  compute_score(test=False) only
+    sees the 32 online proposals and the anchor loss reaches neither z_prop nor the
+    P_base decoder / generator."""
+    from navsim.agents.drive_jepa_perception_based.score_module.posttraj_stage2_sampler import (
+        PostTrajStage2Sampler,
+        Stage2SamplerConfig,
+    )
+
+    B = _B
+    tokens = [f"tok_{i}" for i in range(B)]
+    adapter_only = {
+        "scorer.external_scene_proj.weight",
+        "scorer.external_scene_proj.bias",
+        "scorer.external_temporal_pos",
+    }
+    group_signatures = {}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        metric_root = Path(tmpdir) / "metric_cache"
+        score_root = Path(tmpdir) / "anchor_scores"
+        metric_root.mkdir()
+        score_root.mkdir()
+        metric_paths: Dict[str, str] = {}
+        rng = np.random.default_rng(0)
+        for tok in tokens:
+            (metric_root / tok).mkdir()
+            metric_paths[tok] = str(metric_root / tok)
+            np.save(str(score_root / f"{tok}.npy"), rng.random((8192, 6)).astype(np.float16))
+
+        for source in ("nearest", "external"):
+            agent = _make_agent(
+                posttraj_manifold_delta_enabled=True,
+                posttraj_manifold_num_medoids=_P,
+                posttraj_manifold_lr_scale=10.0,
+                posttraj_manifold_anchor_pose_source=source,
+                freeze_encoder=True,  # launcher recipe: base / manifold groups only
+            )
+            cfg, m = agent._config, _iter2_prepare(agent._pad_model)
+            m.configure_posttraj_stage2_trainable()
+            # Stage-2 loss branch (its __init__ branch would need a real checkpoint).
+            cfg.posttraj_stage2_enabled = True
+            cfg.posttraj_stage2_use_anchors = True
+            agent.train_metric_cache_paths = metric_paths
+            agent.test_metric_cache_paths = metric_paths
+            agent._anchor_metric_cache_root = metric_root
+            agent._anchor_score_root = score_root
+            agent._stage2_sampler = PostTrajStage2Sampler(
+                agent.anchors,
+                Stage2SamplerConfig(
+                    num_local_hard=16, num_balanced=16, nearest_per_proposal=16,
+                    min_score_gap=0.1, yaw_weight=0.5,
+                    sampling_profile="balanced", seed=0,
+                ),
+            )
+
+            params = dict(m.named_parameters())
+            names = {id(p): n for n, p in params.items()}
+            adapter = sorted(n for n in params if n.startswith(_ITER2_EXT_PREFIXES))
+            assert adapter_only <= set(adapter)
+            assert all(params[n].requires_grad for n in adapter)
+            groups = agent.get_optimizers().param_groups
+            group_signatures[source] = [
+                (sorted(names[id(p)] for p in grp["params"]), grp["lr"],
+                 sorted(k for k in grp if k != "params"))
+                for grp in groups
+            ]
+            for n in adapter:
+                owners = [grp for grp in groups if any(p is params[n] for p in grp["params"])]
+                assert len(owners) == 1 and "lr_scale" not in owners[0], n
+                assert owners[0]["lr"] == pytest.approx(1e-4), n
+
+            m.train()
+            out = m(_features(B))
+            seen: List[int] = []
+
+            def _tracking_cs(tgt, props, test=True):
+                if not test:
+                    seen.append(props.shape[1])
+                return _fake_compute_score(props, B, props.shape[1])
+
+            agent.compute_score = _tracking_cs
+            loss_dict = agent.pad_loss(
+                {"trajectory": torch.zeros(B, _T, 3), "token": tokens}, out, cfg
+            )
+            assert seen == [_P], seen
+            anchor_loss = loss_dict["anchor_final_loss"]
+            (z_grad,) = torch.autograd.grad(
+                anchor_loss, out["candidate_future_tokens"],
+                retain_graph=True, allow_unused=True,
+            )
+            assert z_grad is None, "anchor loss reached z_prop"
+            m.zero_grad(set_to_none=True)
+            anchor_loss.backward()
+
+            def _nonzero(name):
+                grad = params[name].grad
+                return grad is not None and float(grad.abs().sum()) > 0
+
+            assert all(_nonzero(n) for n in adapter if n not in adapter_only), source
+            if source == "external":
+                assert all(_nonzero(n) for n in adapter_only)
+            else:
+                assert all(params[n].grad is None for n in adapter_only)
+            assert _nonzero("_future_predictor.delta_zero_proj.weight")
+            leaked = sorted(
+                n for n, p in params.items()
+                if p.grad is not None and n.startswith(_ITER2_NO_ANCHOR_GRAD)
+            )
+            assert not leaked, f"{source}: anchor loss reached {leaked}"
+    assert group_signatures["nearest"] == group_signatures["external"]
+
+
+def test_iter2_external_anchor_path_gradient_boundary():
+    """Iter2 (iv): with every parameter trainable, the 'external' anchor path (logits
+    plus cf and reverse-cf heads) sends no gradient to the scene map, the generator
+    (proposals, native q) or the P_base tokens, while the pose adapter is trained."""
+    m = _iter2_model(seed=2, posttraj_manifold_anchor_pose_source="external").train()
+    pred = m(_features())
+    scene_leaf = pred["manifold_state"].scene_map.detach().clone().requires_grad_(True)
+    state = pred["manifold_state"]._replace(scene_map=scene_leaf)
+    anchors, nearest = _iter2_anchors(state)
+    out = m.score_anchor_trajectories(
+        anchors, nearest, dict(pred, manifold_state=state),
+        compute_cf=True, compute_cf_reverse=True,
+    )
+    loss = (
+        out.logits.float().pow(2).mean()
+        + out.cf_pred.float().sum()
+        + out.cf_pred_reverse.float().sum()
+    )
+    upstream = {
+        "scene_map": scene_leaf,
+        "proposals": pred["proposals"],
+        "pose_tokens": state.pose_tokens,
+        "z_prop": state.rollout.z_prop,
+        "z_base": state.rollout.z_base,
+    }
+    assert all(t.requires_grad for t in upstream.values())
+    grads = torch.autograd.grad(
+        loss, list(upstream.values()), retain_graph=True, allow_unused=True
+    )
+    for name, grad in zip(upstream, grads):
+        assert grad is None, f"anchor path leaked gradient into {name}"
+    m.zero_grad(set_to_none=True)
+    loss.backward()
+    params = dict(m.named_parameters())
+    for name in (
+        "scorer.external_scene_proj.weight",
+        "scorer.external_scene_proj.bias",
+        "scorer.external_temporal_pos",
+        "scorer.trajectory_embed.mlp.0.weight",
+    ):
+        grad = params[name].grad
+        assert grad is not None and float(grad.abs().sum()) > 0, name
+    leaked = sorted(
+        n for n, p in params.items()
+        if p.grad is not None and n.startswith(_ITER2_NO_ANCHOR_GRAD)
+    )
+    assert not leaked, leaked
+
+
+def test_iter2_hybrid_external_keeps_32_online_and_shapes():
+    """Iter2 (v): hybrid inference with 'external' keeps the 32 online proposals and
+    their scores untouched (== non-hybrid forward == 'nearest'), returns [B,32+N]
+    pools with trajectory == pool[argmax pdm], and scores the pool anchors (chunked)
+    with external pose tokens."""
+    N, G, B = 12, 4, _B
+    kw = dict(
+        posttraj_manifold_num_medoids=_P,
+        posttraj_hybrid_infer_enabled=True,
+        posttraj_hybrid_infer_num_anchors=N,
+        posttraj_hybrid_infer_num_global=G,
+        posttraj_hybrid_infer_chunk_size=5,
+    )
+    m = _iter2_model(seed=4, posttraj_manifold_anchor_pose_source="external", **kw).eval()
+    ref = _iter2_model(seed=4, **kw).eval()  # 'nearest'
+    ref.load_state_dict(m.state_dict())  # strict: no new parameter / buffer
+    assert m._config.proposal_num == _P == 32
+    with torch.no_grad():
+        p32 = m(_features())
+        hybrid = m(_features(), hybrid_inference=True)
+        hybrid_ref = ref(_features(), hybrid_inference=True)
+        state = p32["manifold_state"]
+        pool = m._hybrid_pool(p32["proposals"].detach().float())
+        arol = m._future_predictor.manifold_anchor_rollout(
+            state.scene_map, pool.anchors, pool.nearest_proposal_idx,
+            state.proposals, state.rollout,
+        )
+        scene = state.scene_map.detach()
+        expected = m.scorer.score_anchors_legacy(
+            pool.anchors, m.scorer.external_pose_tokens(pool.anchors, scene),
+            scene, arol.z_ext, None,
+        )
+
+    assert p32["proposals"].shape == (B, _P, _T, 3)
+    assert hybrid["proposals"].shape == (B, _P + N, _T, 3)
+    assert hybrid["pred_logit"].shape == (B, _P + N, 6)
+    assert hybrid["pdm_score"].shape == (B, _P + N)
+    assert hybrid["trajectory"].shape == (B, _T, 3)
+    assert hybrid["online_proposals"].shape == (B, _P, _T, 3)
+    assert hybrid["hybrid_anchor_indices"].shape == (B, N)
+    assert hybrid["proposal_list"][-1].shape == (B, _P, _T, 3)
+    rows = torch.arange(B)
+    assert torch.equal(
+        hybrid["trajectory"], hybrid["proposals"][rows, hybrid["pdm_score"].argmax(dim=1)]
+    )
+    # Online part: untouched by the switch.
+    for key in ("online_proposals", "online_pred_logit", "online_pdm_score"):
+        assert torch.equal(hybrid[key], hybrid_ref[key]), key
+    assert torch.equal(hybrid["proposals"][:, :_P], p32["proposals"])
+    assert torch.equal(hybrid["online_pred_logit"], p32["pred_logit"])
+    assert torch.equal(hybrid["online_pdm_score"], p32["pdm_score"])
+    # Anchor part: external pose tokens on the manifold z_ext.
+    assert torch.equal(hybrid["proposals"][:, _P:], pool.anchors.to(hybrid["proposals"].dtype))
+    assert torch.allclose(hybrid["pred_logit"][:, _P:], expected, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(hybrid["pred_logit"][:, _P:], hybrid_ref["pred_logit"][:, _P:])
+
+
+def test_iter2_launcher_and_yaml_default_nearest():
+    """Iter2: the switch defaults to 'nearest' in DriveJEPAConfig, the agent yaml and the
+    Stage-A/Stage-2 launcher (env POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE -> hydra
+    override); no MDWM launcher hard-codes it."""
+    from omegaconf import OmegaConf
+
+    root = Path(__file__).resolve().parents[1]
+    assert DriveJEPAConfig().posttraj_manifold_anchor_pose_source == "nearest"
+    agent_yaml = OmegaConf.load(
+        root / "navsim/planning/script/config/common/agent"
+        / "drive_jepa_perception_based_agent.yaml"
+    )
+    assert agent_yaml.config.posttraj_manifold_anchor_pose_source == "nearest"
+    stage_a = (root / "scripts/training/run_posttraj_future_stageA.sh").read_text()
+    assert (
+        'POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE="${POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE:-nearest}"'
+        in stage_a
+    )
+    assert (
+        '"agent.config.posttraj_manifold_anchor_pose_source='
+        '${POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE}"' in stage_a
+    )
+    for script in sorted((root / "scripts/training").glob("run_mdwm_*.sh")):
+        assert "POSTTRAJ_MANIFOLD_ANCHOR_POSE_SOURCE" not in script.read_text(), script.name

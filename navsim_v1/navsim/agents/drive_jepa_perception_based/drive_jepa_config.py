@@ -153,6 +153,10 @@ class DriveJEPAConfig:
     posttraj_manifold_kmedoids_iters: int = 3
     posttraj_manifold_lr_scale: float = 1.0
     posttraj_manifold_distill_weight: float = 0.0
+    # Iter2: pose tokens of manifold anchors on the legacy scorer path.
+    # 'nearest' = gather the nearest online proposal's native q (default);
+    # 'external' = scorer.external_pose_tokens(anchor, scene) (no q borrowing).
+    posttraj_manifold_anchor_pose_source: str = "nearest"
     posttraj_bi_anchor_jepa_enabled: bool = False
     posttraj_bi_anchor_jepa_weight: float = 0.1
     posttraj_bi_anchor_path_weight: float = 0.05
@@ -420,6 +424,25 @@ def validate_manifold_config(config) -> None:
         delta_layers = getattr(config, 'posttraj_manifold_delta_layers', 1)
         if delta_layers < 1:
             raise ValueError('cf_delta_align/cf_antisym/manifold_distill/bi_anchor require delta_layers>=1')
+
+    # Iter2: anchor pose-token source of the legacy-scorer manifold anchor path.
+    anchor_pose_source = getattr(config, 'posttraj_manifold_anchor_pose_source', 'nearest')
+    if anchor_pose_source not in ('nearest', 'external'):
+        raise ValueError(
+            f'posttraj_manifold_anchor_pose_source must be in {{nearest, external}}, got {anchor_pose_source!r}')
+    if anchor_pose_source == 'external':
+        if not manifold_enabled:
+            raise ValueError(
+                "posttraj_manifold_anchor_pose_source='external' requires posttraj_manifold_delta_enabled=True")
+        if getattr(config, 'posttraj_tangent_diff_scorer_enabled', False):
+            raise ValueError(
+                "posttraj_manifold_anchor_pose_source='external' is incompatible with "
+                "posttraj_tangent_diff_scorer_enabled=True (tangent anchor scoring consumes no pose tokens)")
+        if getattr(config, 'posttraj_tangent_refine_mode', 'none') != 'none':
+            raise ValueError(
+                "posttraj_manifold_anchor_pose_source='external' is incompatible with "
+                "posttraj_tangent_refine_mode != 'none' (refined copies of online proposals would no longer "
+                "reproduce their native-q pool scores at zero offset)")
 
     # Rule 5: full_candidate_latent with offsets != (1,) only allowed when manifold enabled
     full_candidate_latent = getattr(config, 'posttraj_full_candidate_latent', False)
