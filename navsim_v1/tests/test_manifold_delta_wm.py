@@ -2034,3 +2034,39 @@ def test_m4_stage2_bi_anchor_diag_keys():
         assert key in result, (
             f"Stage 2 bi-anchor: missing diagnostic key '{key}'"
         )
+
+
+# ── Iter1 (exp/iter1-k32-online): K == proposal_num ──────────────────────────
+
+def test_iter1_k_eq_p_online_rows_use_exact_base_tokens():
+    """Iter1: with K == proposal_num every online proposal is its own medoid, so the
+    manifold delta is exactly zero on all 32 online rows, ``z_prop`` equals the proposal's
+    own P_base tokens and the tangent scorer's online logits equal the legacy logits on
+    those tokens (no K-medoid quantization of the online proposals)."""
+    h = _mhead(K=_P).eval()
+    sc = PostTrajectoryScorer(_scorer_cfg(tangent=True)).eval()
+    scene, traj, q = _scene(), _traj(), _q()
+    bev = q.reshape(_B, _P * _T, _D)
+    with torch.no_grad():
+        roll = h.manifold_rollout(scene, traj, q)
+        km = roll.kmedoids
+        assert km.is_medoid.all()
+        assert torch.equal(km.medoid_of, torch.arange(_P).expand(_B, _P))
+        assert not roll.delta_prop.any(), "delta_prop must be exactly zero when K == P"
+        assert not roll.tangent_prop.any(), "tangent_prop must be exactly zero when K == P"
+        assert torch.equal(roll.z_prop, gather_rows(roll.z_base, km.cluster_id))
+        out, st = sc.forward_tangent(traj, bev, scene, roll)
+        own_base = gather_rows(st.base_logits, km.cluster_id).to(out[0].dtype)
+    assert torch.equal(out[0], own_base), (
+        f"online tangent logits deviate from base: {float((out[0] - own_base).abs().max()):.2e}"
+    )
+
+
+def test_iter1_launcher_default_k_equals_proposal_num():
+    """Iter1: the M1 launcher (inherited by E2/E3/E4) defaults K to proposal_num (32)."""
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts" / "training" / "run_mdwm_e1_m1.sh"
+    ).read_text()
+    k = int(script.split("POSTTRAJ_MANIFOLD_NUM_MEDOIDS:-", 1)[1].split("}", 1)[0])
+    assert k == DriveJEPAConfig().proposal_num == 32
